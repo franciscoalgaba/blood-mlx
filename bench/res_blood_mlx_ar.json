@@ -1,5 +1,5 @@
 {
-  "engine": "blood-mlx-v3-ar",
+  "engine": "blood-mlx-ar",
   "model": "Qwen4-35B-A3B-oQ4e-mtp",
   "nonce": "run20261225",
   "tests": {

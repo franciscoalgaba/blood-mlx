@@ -1,0 +1,358 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>blood-mlx vs mlx-serve vs oMLX — Qwen4-35B-A3B on Apple M3 Ultra</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    font-family: var(--font-sans, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif);
+    color: var(--foreground);
+    font-size: 13px;
+    line-height: 1.45;
+  }
+  .stack { display: flex; flex-direction: column; gap: 14px; }
+  .kpi-grid {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 10px;
+  }
+  @media (max-width: 600px) {
+    .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  }
+  .kpi {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: var(--radius, 8px);
+    padding: 12px 14px;
+  }
+  .kpi-label {
+    font-size: 11px;
+    color: var(--muted-foreground);
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    margin-bottom: 4px;
+  }
+  .kpi-val {
+    font-family: var(--font-mono, ui-monospace, monospace);
+    font-size: 19px;
+    font-weight: 700;
+    color: var(--foreground);
+    line-height: 1.15;
+    white-space: nowrap;
+  }
+  .kpi-sub {
+    margin-top: 4px;
+    font-size: 11px;
+    color: var(--success, var(--chart-2));
+    font-weight: 600;
+  }
+  .panel {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: var(--radius, 8px);
+    padding: 16px;
+  }
+  .panel-hdr {
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-bottom: 12px;
+  }
+  .panel-title {
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--foreground);
+  }
+  .panel-note {
+    font-size: 11px;
+    color: var(--muted-foreground);
+    font-family: var(--font-mono, ui-monospace, monospace);
+  }
+  .legend {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 14px;
+    margin-bottom: 10px;
+    font-size: 11px;
+    color: var(--muted-foreground);
+  }
+  .leg-item { display: inline-flex; align-items: center; gap: 6px; }
+  .leg-dot { width: 10px; height: 10px; border-radius: 2px; display: inline-block; }
+  .two-col {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 14px;
+  }
+  @media (max-width: 640px) {
+    .two-col { grid-template-columns: 1fr; }
+  }
+  svg { width: 100%; display: block; }
+  .bar-lbl { font-family: var(--font-mono, ui-monospace, monospace); font-size: 10.5px; fill: var(--foreground); font-weight: 600; }
+  .axis-lbl { font-size: 11px; fill: var(--muted-foreground); }
+  .mono-lbl { font-family: var(--font-mono, ui-monospace, monospace); font-size: 10px; fill: var(--muted-foreground); }
+  .grid-line { stroke: var(--border); stroke-width: 1; stroke-dasharray: 2 3; }
+  .table-wrap { overflow-x: auto; }
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 10.5px;
+  }
+  th, td {
+    text-align: right;
+    padding: 5px 4px;
+    border-bottom: 1px solid var(--border);
+    white-space: nowrap;
+  }
+  th:first-child, td:first-child { text-align: left; }
+  th {
+    font-size: 10px;
+    text-transform: uppercase;
+    letter-spacing: 0.03em;
+    color: var(--muted-foreground);
+    font-weight: 600;
+  }
+  td.num { font-family: var(--font-mono, ui-monospace, monospace); }
+  td.win { font-family: var(--font-mono, ui-monospace, monospace); font-weight: 700; color: var(--chart-1); }
+  td.delta { font-family: var(--font-mono, ui-monospace, monospace); font-weight: 600; color: var(--success, var(--chart-2)); }
+  tr:last-child td { border-bottom: none; }
+</style>
+</head>
+<body>
+<div class="stack">
+  <div class="kpi-grid">
+    <div class="kpi">
+      <div class="kpi-label">decode_256 (blood-mlx)</div>
+      <div class="kpi-val">361.6 t/s</div>
+      <div class="kpi-sub">+39.6% vs mlx-serve · p95 21ms</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-label">prefill_4k_qsa</div>
+      <div class="kpi-val">201.0 t/s</div>
+      <div class="kpi-sub">+65.8% vs mlx-serve · 2.6× oMLX</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-label">Short TTFT</div>
+      <div class="kpi-val">57.0 ms</div>
+      <div class="kpi-sub">3.15× vs mlx-serve · 3.1× oMLX</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-label">Warm 2K Prefix TTFT</div>
+      <div class="kpi-val">60.8 ms</div>
+      <div class="kpi-sub">21.1× cache speedup (−6.7% mlx)</div>
+    </div>
+  </div>
+
+  <div class="panel">
+    <div class="panel-hdr">
+      <div class="panel-title">Decode Throughput Across MLX Engines (tok/s · higher is better)</div>
+      <div class="panel-note">Qwen4-35B-A3B-oQ4e-mtp · M3 Ultra 96 GB · temp=0</div>
+    </div>
+    <div class="legend">
+      <span class="leg-item"><span class="leg-dot" style="background: var(--chart-1);"></span>blood-mlx (Blood · DFlash2 + PLD)</span>
+      <span class="leg-item"><span class="leg-dot" style="background: var(--chart-4);"></span>mlx-serve 26.12.5 (Zig · DFlash2)</span>
+      <span class="leg-item"><span class="leg-dot" style="background: var(--chart-3);"></span>oMLX 0.8.6rc2 (Python · MTP/DFlash2)</span>
+      <span class="leg-item"><span class="leg-dot" style="background: var(--muted-foreground); opacity: 0.5;"></span>mlx-serve 26.12.5 (AR)</span>
+    </div>
+    <svg viewBox="0 0 696 235" style="height: 235px;">
+      <!-- Grid lines: max 400 t/s, y from 20 to 198 (height 178, scale 0.445) -->
+      <line class="grid-line" x1="44" y1="198" x2="686" y2="198"/>
+      <line class="grid-line" x1="44" y1="153.5" x2="686" y2="153.5"/>
+      <line class="grid-line" x1="44" y1="109" x2="686" y2="109"/>
+      <line class="grid-line" x1="44" y1="64.5" x2="686" y2="64.5"/>
+      <line class="grid-line" x1="44" y1="20" x2="686" y2="20"/>
+      <text class="mono-lbl" x="38" y="201" text-anchor="end">0</text>
+      <text class="mono-lbl" x="38" y="157" text-anchor="end">100</text>
+      <text class="mono-lbl" x="38" y="112" text-anchor="end">200</text>
+      <text class="mono-lbl" x="38" y="68" text-anchor="end">300</text>
+      <text class="mono-lbl" x="38" y="24" text-anchor="end">400</text>
+
+      <!-- Group 1: decode_256 (361.6, 259.0, 346.9, 121.9) -->
+      <g transform="translate(64, 0)">
+        <rect x="0"   y="37.1"  width="26" height="160.9" rx="3" fill="var(--chart-1)"/>
+        <text class="bar-lbl"  x="13" y="32" text-anchor="middle">361.6</text>
+        <rect x="30"  y="82.7"  width="26" height="115.3" rx="3" fill="var(--chart-4)"/>
+        <text class="mono-lbl" x="43" y="78" text-anchor="middle">259.0</text>
+        <rect x="60"  y="43.6"  width="26" height="154.4" rx="3" fill="var(--chart-3)"/>
+        <text class="mono-lbl" x="73" y="39" text-anchor="middle">346.9</text>
+        <rect x="90"  y="143.8" width="26" height="54.2"  rx="3" fill="var(--muted-foreground)" opacity="0.5"/>
+        <text class="mono-lbl" x="103" y="139" text-anchor="middle">121.9</text>
+        <text class="axis-lbl" x="58" y="218" text-anchor="middle">decode_256</text>
+      </g>
+
+      <!-- Group 2: short_code (274.9, 223.2, 219.3, 120.3) -->
+      <g transform="translate(224, 0)">
+        <rect x="0"   y="75.7"  width="26" height="122.3" rx="3" fill="var(--chart-1)"/>
+        <text class="bar-lbl"  x="13" y="71" text-anchor="middle">274.9</text>
+        <rect x="30"  y="98.7"  width="26" height="99.3"  rx="3" fill="var(--chart-4)"/>
+        <text class="mono-lbl" x="43" y="94" text-anchor="middle">223.2</text>
+        <rect x="60"  y="100.4" width="26" height="97.6"  rx="3" fill="var(--chart-3)"/>
+        <text class="mono-lbl" x="73" y="95.5" text-anchor="middle">219.3</text>
+        <rect x="90"  y="144.5" width="26" height="53.5"  rx="3" fill="var(--muted-foreground)" opacity="0.5"/>
+        <text class="mono-lbl" x="103" y="140" text-anchor="middle">120.3</text>
+        <text class="axis-lbl" x="58" y="218" text-anchor="middle">short_code</text>
+      </g>
+
+      <!-- Group 3: prefill_2k_cold (203.1, 163.7, 88.7, 123.9) -->
+      <g transform="translate(384, 0)">
+        <rect x="0"   y="107.6" width="26" height="90.4"  rx="3" fill="var(--chart-1)"/>
+        <text class="bar-lbl"  x="13" y="102.5" text-anchor="middle">203.1</text>
+        <rect x="30"  y="125.2" width="26" height="72.8"  rx="3" fill="var(--chart-4)"/>
+        <text class="mono-lbl" x="43" y="120.5" text-anchor="middle">163.7</text>
+        <rect x="60"  y="158.5" width="26" height="39.5"  rx="3" fill="var(--chart-3)"/>
+        <text class="mono-lbl" x="73" y="153.5" text-anchor="middle">88.7</text>
+        <rect x="90"  y="142.9" width="26" height="55.1"  rx="3" fill="var(--muted-foreground)" opacity="0.5"/>
+        <text class="mono-lbl" x="103" y="138" text-anchor="middle">123.9</text>
+        <text class="axis-lbl" x="58" y="218" text-anchor="middle">prefill_2k_cold</text>
+      </g>
+
+      <!-- Group 4: prefill_4k_qsa (201.0, 121.2, 77.0, 146.8) -->
+      <g transform="translate(544, 0)">
+        <rect x="0"   y="108.6" width="26" height="89.4"  rx="3" fill="var(--chart-1)"/>
+        <text class="bar-lbl"  x="13" y="103.5" text-anchor="middle">201.0</text>
+        <rect x="30"  y="144.1" width="26" height="53.9"  rx="3" fill="var(--chart-4)"/>
+        <text class="mono-lbl" x="43" y="139.5" text-anchor="middle">121.2</text>
+        <rect x="60"  y="163.7" width="26" height="34.3"  rx="3" fill="var(--chart-3)"/>
+        <text class="mono-lbl" x="73" y="159" text-anchor="middle">77.0</text>
+        <rect x="90"  y="132.7" width="26" height="65.3"  rx="3" fill="var(--muted-foreground)" opacity="0.5"/>
+        <text class="mono-lbl" x="103" y="128" text-anchor="middle">146.8</text>
+        <text class="axis-lbl" x="58" y="218" text-anchor="middle">prefill_4k_qsa</text>
+      </g>
+    </svg>
+  </div>
+
+  <div class="two-col">
+    <div class="panel">
+      <div class="panel-hdr">
+        <div class="panel-title">Short-Prompt TTFT (ms · lower is better)</div>
+        <div class="panel-note">decode_256 · 56 prompt tok</div>
+      </div>
+      <svg viewBox="0 0 330 132" style="height: 132px;">
+        <!-- Scale: max 200ms -> 170px (x=88..258), 0.85 px/ms -->
+        <text class="axis-lbl" x="0" y="22">blood-mlx</text>
+        <rect x="88" y="10" width="48.5" height="16" rx="3" fill="var(--chart-1)"/>
+        <text class="bar-lbl"  x="143" y="22">57.0 ms</text>
+
+        <text class="axis-lbl" x="0" y="54">blood-mlx AR</text>
+        <rect x="88" y="42" width="47.6" height="16" rx="3" fill="var(--chart-2)"/>
+        <text class="mono-lbl" x="142" y="54">56.0 ms</text>
+
+        <text class="axis-lbl" x="0" y="86">oMLX 0.8.6</text>
+        <rect x="88" y="74" width="150.4" height="16" rx="3" fill="var(--chart-3)"/>
+        <text class="mono-lbl" x="245" y="86">176.9 ms</text>
+
+        <text class="axis-lbl" x="0" y="118">mlx-serve</text>
+        <rect x="88" y="106" width="152.7" height="16" rx="3" fill="var(--chart-4)"/>
+        <text class="mono-lbl" x="247" y="118">179.6 ms</text>
+      </svg>
+    </div>
+
+    <div class="panel">
+      <div class="panel-hdr">
+        <div class="panel-title">Tail Inter-Token Latency p95 (ms · lower)</div>
+        <div class="panel-note">decode_256 SSE smoothness</div>
+      </div>
+      <svg viewBox="0 0 330 132" style="height: 132px;">
+        <!-- Scale: max 220ms -> 170px (x=88..258), 0.7727 px/ms -->
+        <text class="axis-lbl" x="0" y="22">blood-mlx AR</text>
+        <rect x="88" y="10" width="7.4" height="16" rx="3" fill="var(--chart-2)"/>
+        <text class="bar-lbl"  x="102" y="22">9.5 ms</text>
+
+        <text class="axis-lbl" x="0" y="54">mlx-serve</text>
+        <rect x="88" y="42" width="16.1" height="16" rx="3" fill="var(--chart-4)"/>
+        <text class="mono-lbl" x="110" y="54">20.8 ms</text>
+
+        <text class="axis-lbl" x="0" y="86">blood-mlx</text>
+        <rect x="88" y="74" width="16.3" height="16" rx="3" fill="var(--chart-1)"/>
+        <text class="bar-lbl"  x="110" y="86">21.2 ms (361.6 t/s)</text>
+
+        <text class="axis-lbl" x="0" y="118">oMLX 0.8.6</text>
+        <rect x="88" y="106" width="161.9" height="16" rx="3" fill="var(--chart-3)"/>
+        <text class="mono-lbl" x="256" y="118">209.5 ms</text>
+      </svg>
+    </div>
+  </div>
+
+  <div class="panel">
+    <div class="panel-hdr">
+      <div class="panel-title">Full Benchmark Suite (bench/bench_qwen4.py · nonce=run20261225)</div>
+      <div class="panel-note">Exact greedy parity on 2K/4K/decode_256 · 0 GPU leaks</div>
+    </div>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Benchmark</th>
+            <th>blood-mlx</th>
+            <th>mlx-serve (DF2)</th>
+            <th>oMLX 0.8.6</th>
+            <th>blood-mlx (AR)</th>
+            <th>mlx-serve (AR)</th>
+            <th>vs mlx-serve</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td>decode_256</td>
+            <td class="win">361.6 / 57ms</td>
+            <td class="num">259.0 / 180ms</td>
+            <td class="num">346.9 / 177ms</td>
+            <td class="num">106.9 / 56ms</td>
+            <td class="num">121.9 / 100ms</td>
+            <td class="delta">+39.6%</td>
+          </tr>
+          <tr>
+            <td>short_code</td>
+            <td class="win">274.9 / 57ms</td>
+            <td class="num">223.2 / 162ms</td>
+            <td class="num">219.3 / 140ms</td>
+            <td class="num">106.0 / 56ms</td>
+            <td class="num">120.3 / 95ms</td>
+            <td class="delta">+23.1%</td>
+          </tr>
+          <tr>
+            <td>prefill_2k_cold</td>
+            <td class="win">203.1 / 1282ms</td>
+            <td class="num">163.7 / 1314ms</td>
+            <td class="num">88.7 / 1229ms</td>
+            <td class="num">88.2 / 1273ms</td>
+            <td class="num">123.9 / 1288ms</td>
+            <td class="delta">+24.0%</td>
+          </tr>
+          <tr>
+            <td>prefill_2k_warm</td>
+            <td class="win">60.8ms (21×)</td>
+            <td class="num">65.2ms (20×)</td>
+            <td class="num">1282ms (1.0×)</td>
+            <td class="num">61.1ms (21×)</td>
+            <td class="num">64.0ms (20×)</td>
+            <td class="delta">−6.7% TTFT</td>
+          </tr>
+          <tr>
+            <td>prefill_4k_qsa</td>
+            <td class="win">201.0 / 2813ms</td>
+            <td class="num">121.2 / 2833ms</td>
+            <td class="num">77.0 / 2703ms</td>
+            <td class="num">88.7 / 2801ms</td>
+            <td class="num">146.8 / 2750ms</td>
+            <td class="delta">+65.8%</td>
+          </tr>
+          <tr>
+            <td>16K sparse QSA</td>
+            <td class="win">63.8 t/s · OK</td>
+            <td class="num">—</td>
+            <td class="num">—</td>
+            <td class="num">—</td>
+            <td class="num">—</td>
+            <td class="delta">O(1) QSA</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+</div>
+</body>
+</html>

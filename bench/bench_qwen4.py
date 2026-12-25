@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 """
-Defined, reproducible head-to-head benchmark for Qwen4-35B-A3B-oQ4e-mtp:
-  blood-mlx (`bmlx-serve`) vs `mlx-serve` (Zig)
+Reproducible head-to-head benchmark for Qwen4-35B-A3B-oQ4e-mtp across MLX engines:
+  blood-mlx (`bmlx-serve`) vs `mlx-serve` (Zig), `oMLX`, and Python MLX frameworks.
 
 Measures over identical OpenAI `/v1/chat/completions` SSE streaming requests:
-  1. short_code   : Greedy correctness & short latency (~80 tok -> 128 tok)
-  2. prefill_2k   : Cold prefill ~2,000 tok + needle recall -> 64 tok
-  3. warm_2k      : Warm prefix-cache hit on same ~2,000 tok prefix -> 64 tok
-  4. prefill_4k   : Cold prefill ~4,200 tok (triggers Qwen4 QSA sparse indexer >2052) + needle recall
+  1. short_code   : Greedy correctness & short latency (~55 tok -> 128 tok)
+  2. prefill_2k   : Cold prefill ~2,700 tok + needle recall -> 48 tok
+  3. warm_2k      : Warm prefix-cache hit on same ~2,700 tok prefix -> 32 tok
+  4. prefill_4k   : Cold prefill ~5,885 tok (triggers Qwen4 QSA sparse indexer >2052) + needle recall
   5. decode_256   : Sustained decode throughput & p50/p95 ITL (256 tok)
 """
 
@@ -56,6 +56,7 @@ def stream_chat(base_url: str, model: str, messages: list, max_tokens: int, time
         "max_tokens": max_tokens,
         "temperature": 0.0,
         "stream": True,
+        "stream_options": {"include_usage": True},
         "enable_thinking": False,
         "reasoning_effort": "none",
     }
@@ -104,8 +105,13 @@ def stream_chat(base_url: str, model: str, messages: list, max_tokens: int, time
     ttft_ms = ((first_tok_t - t0) * 1000.0) if first_tok_t else ((t_end - t0) * 1000.0)
     total_ms = (t_end - t0) * 1000.0
     n_events = len(tok_times)
+    comp_tokens = (
+        int(usage["completion_tokens"])
+        if (isinstance(usage, dict) and usage.get("completion_tokens"))
+        else n_events
+    )
     decode_s = (t_end - first_tok_t) if (first_tok_t and t_end > first_tok_t) else 0.0
-    decode_tps = ((n_events - 1) / decode_s) if (n_events > 1 and decode_s > 0) else 0.0
+    decode_tps = ((comp_tokens - 1) / decode_s) if (comp_tokens > 1 and decode_s > 0) else 0.0
 
     itls_ms = [
         (tok_times[i] - tok_times[i - 1]) * 1000.0
@@ -121,6 +127,7 @@ def stream_chat(base_url: str, model: str, messages: list, max_tokens: int, time
     return {
         "text": text,
         "stream_chunks": n_events,
+        "completion_tokens": comp_tokens,
         "ttft_ms": round(ttft_ms, 2),
         "total_ms": round(total_ms, 2),
         "decode_tps": round(decode_tps, 2),
