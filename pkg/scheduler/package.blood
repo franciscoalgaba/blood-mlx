@@ -1,0 +1,7 @@
+Package {
+    name: "bmlx.scheduler"
+    caps: []
+    deps: [
+        Dep { name: "bmlx.core" },
+    ]
+}

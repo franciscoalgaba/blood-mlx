@@ -1,0 +1,2459 @@
+namespace bmlx.models
+
+/// Quantized affine linear projection (or embedding table).
+pub linear struct QLinear {
+    pub weight: bmlx.ffi.Tensor
+    pub scales: bmlx.ffi.Tensor
+    pub biases: bmlx.ffi.Tensor
+    pub bits: i32
+    pub group_size: i32
+}
+
+pub fn QLinear.free(move q: QLinear) -> () needs { bmlx.ffi.MlxC } {
+    let QLinear { weight, scales, biases, bits: _, group_size: _ } = move q
+    weight.free()
+    scales.free()
+    biases.free()
+}
+
+pub fn QLinear.forward(q: QLinear, x: bmlx.ffi.Tensor) -> bmlx.ffi.Tensor needs { bmlx.ffi.MlxC } fails { bmlx.ffi.MlxError } {
+    bmlx.ffi.qmm_v3(x, q.weight, q.scales, q.biases, q.group_size, q.bits)?
+}
+
+pub fn QLinear.embed(q: QLinear, ids: bmlx.ffi.Tensor, out_dtype: i32) -> bmlx.ffi.Tensor needs { bmlx.ffi.MlxC } fails { bmlx.ffi.MlxError } {
+    let w = bmlx.ffi.take_axis(q.weight, ids, 0)?
+    defer w.free()
+    let s = bmlx.ffi.take_axis(q.scales, ids, 0)?
+    defer s.free()
+    let b = bmlx.ffi.take_axis(q.biases, ids, 0)?
+    defer b.free()
+    bmlx.ffi.dequantize(w, s, b, q.group_size, q.bits, out_dtype)?
+}
+
+/// Qwen4 manifold Hyper-Connection (mHC) gated residual mixer.
+/// When `has_combine` is true, `down_inj` concatenates `[input_mix_weight_down; block_inject_weight]`
+/// along axis 0 so both execute in ONE fused QMM (`[260, 8192]`).
+pub linear struct HyperConnection {
+    pub hc_norm_scale: bmlx.ffi.Tensor
+    pub down_inj: QLinear
+    pub up: QLinear
+    pub lowrank: i32
+    pub has_combine: bool
+    pub hc_count: i32
+    pub hidden_size: i32
+    pub eps: f32
+}
+
+pub fn HyperConnection.free(move hc: HyperConnection) -> () needs { bmlx.ffi.MlxC } {
+    let HyperConnection { hc_norm_scale, down_inj, up, lowrank: _, has_combine: _, hc_count: _, hidden_size: _, eps: _ } = move hc
+    hc_norm_scale.free()
+    down_inj.free()
+    up.free()
+}
+
+pub linear struct HcOut {
+    pub mixed: bmlx.ffi.Tensor
+    pub inj: Option<bmlx.ffi.Tensor>
+}
+
+pub fn HyperConnection.forward_from_normed(
+    hc: HyperConnection,
+    normed: bmlx.ffi.Tensor,
+) -> HcOut needs { bmlx.ffi.MlxC } fails { bmlx.ffi.MlxError } {
+    let s = normed.dim(1)
+    let down_inj_out = hc.down_inj.forward(normed)?
+    let mixed = try {
+        if s == 1 && hc.up.bits == 8 && hc.up.group_size == 64 && hc.lowrank == 256 {
+            bmlx.ffi.qwen4_hc_up_mix_q8(
+                down_inj_out, hc.up.weight, hc.up.scales, hc.up.biases, normed,
+                hc.hc_count, hc.hidden_size,
+            )?
+        } else {
+            let mix_act = bmlx.ffi.qwen4_hc_down_silu(down_inj_out, hc.hc_count, hc.lowrank)?
+            defer mix_act.free()
+            let mix_up = hc.up.forward(mix_act)?
+            defer mix_up.free()
+            bmlx.ffi.qwen4_hc_mix_mean(mix_up, normed, hc.hc_count, hc.hidden_size)?
+        }
+    } catch {
+        e => {
+            down_inj_out.free()
+            fail e
+        }
+    }
+
+    if hc.has_combine {
+        HcOut { mixed: move mixed, inj: .Some(move down_inj_out) }
+    } else {
+        down_inj_out.free()
+        HcOut { mixed: move mixed, inj: .None }
+    }
+}
+
+pub fn HyperConnection.forward(
+    hc: HyperConnection,
+    hyper_in: bmlx.ffi.Tensor,
+) -> HcOut needs { bmlx.ffi.MlxC } fails { bmlx.ffi.MlxError } {
+    let normed = bmlx.ffi.qwen4_grouped_rmsnorm(hyper_in, hc.hc_norm_scale, hc.hc_count, hc.hidden_size, hc.eps)?
+    defer normed.free()
+    hc.forward_from_normed(normed)?
+}
+
+/// Qwen4 PLE (Engram n-gram conditional embedding) weights at `ple_layer_idx` (layer 1).
+pub linear struct PleWeights {
+    pub table: bmlx.ffi.PleHandle
+    pub weight_scale: bmlx.ffi.Tensor
+    pub multipliers: [i64; 3]
+    pub head_vocab_sizes: Vec<i64>
+    pub head_offsets: Vec<i64>
+    pub key_proj: QLinear
+    pub value_proj: QLinear
+    pub norm_key_scale: bmlx.ffi.Tensor
+    pub norm_query_scale: bmlx.ffi.Tensor
+    pub norm_conv_scale: bmlx.ffi.Tensor
+    pub conv1d_weight: bmlx.ffi.Tensor
+    pub conv_dilation: i32
+    pub conv_state_len: i32
+    pub eos_id: i64
+}
+
+pub fn PleWeights.free(move p: PleWeights) -> () needs { bmlx.ffi.MlxC } {
+    let PleWeights {
+        table, weight_scale, multipliers: _, head_vocab_sizes: _, head_offsets: _,
+        key_proj, value_proj, norm_key_scale, norm_query_scale, norm_conv_scale,
+        conv1d_weight, conv_dilation: _, conv_state_len: _, eos_id: _,
+    } = move p
+    table.close()
+    weight_scale.free()
+    key_proj.free()
+    value_proj.free()
+    norm_key_scale.free()
+    norm_query_scale.free()
+    norm_conv_scale.free()
+    conv1d_weight.free()
+}
+
+/// Pure Blood host-side n-gram hashing identical to `Qwen4ExpNGramEmbedding._host_ngram_indices`.
+pub fn compute_ple_ngram_indices(
+    p: PleWeights,
+    prev0: i64,
+    prev1: i64,
+    tokens: [u32],
+) -> Vec<i64> {
+    let s = tokens.len()
+    let total = 2 + s
+    let hist: Vec<i64> = Vec.with_capacity<i64>(total)
+    hist.push(prev0)
+    hist.push(prev1)
+    for t in tokens {
+        hist.push(t.to_i64())
+    }
+
+    // Track last EOS position strictly before each position i
+    let prev_eos: Vec<i64> = Vec.with_capacity<i64>(total)
+    let last_eos: i64 = -1
+    for i in 0..total {
+        prev_eos.push(last_eos)
+        if hist[i] == p.eos_id {
+            last_eos = i.to_i64()
+        }
+    }
+
+    let n_heads: u64 = 16
+    let out: Vec<i64> = Vec.with_capacity<i64>(s * n_heads)
+    let m0 = p.multipliers[0]
+    let m1 = p.multipliers[1]
+    let m2 = p.multipliers[2]
+
+    for idx in 0..s {
+        let pos = (idx + 2).to_i64()
+        let seg_pos = pos - (prev_eos[idx + 2] + 1)
+
+        let t0 = hist[idx + 2]
+        let t1 = if seg_pos >= 1 && pos - 1 >= 0 { hist[idx + 1] } else { p.eos_id }
+        let t2 = if seg_pos >= 2 && pos - 2 >= 0 { hist[idx] } else { p.eos_id }
+
+        let mix2 = (t0 * m0) ^ (t1 * m1)
+        let mix3 = mix2 ^ (t2 * m2)
+
+        // 8 bigram heads (0..8)
+        for h in 0..8u64 {
+            let sz = p.head_vocab_sizes[h]
+            let off = p.head_offsets[h]
+            let rem = ((mix2 % sz) + sz) % sz
+            out.push(rem + off)
+        }
+        // 8 trigram heads (8..16)
+        for h in 8..16u64 {
+            let sz = p.head_vocab_sizes[h]
+            let off = p.head_offsets[h]
+            let rem = ((mix3 % sz) + sz) % sz
+            out.push(rem + off)
+        }
+    }
+    move out
+}
+
+pub fn PleWeights.forward_opt_normed(
+    p: PleWeights,
+    hidden_states: bmlx.ffi.Tensor,
+    tokens: [u32],
+    mut gdn_cache: bmlx.cache.GdnLayerCache,
+    hc_count: i32,
+    hidden_size: i32,
+    eps: f32,
+    capture_normed: bool,
+    mut normed_out: Option<bmlx.ffi.Tensor>,
+) -> bmlx.ffi.Tensor needs { bmlx.ffi.MlxC } fails { bmlx.ffi.MlxError } {
+    let b = hidden_states.dim(0)
+    let s = hidden_states.dim(1)
+    let hc_dim = hc_count * hidden_size
+    let dt = hidden_states.dtype()
+
+    let flat_idx = compute_ple_ngram_indices(p, gdn_cache.ple_prev0, gdn_cache.ple_prev1, tokens)
+    // Update rolling 2-token history
+    let n_toks = tokens.len()
+    if n_toks >= 2 {
+        gdn_cache.ple_prev0 = tokens[n_toks - 2].to_i64()
+        gdn_cache.ple_prev1 = tokens[n_toks - 1].to_i64()
+    } else if n_toks == 1 {
+        gdn_cache.ple_prev0 = gdn_cache.ple_prev1
+        gdn_cache.ple_prev1 = tokens[0].to_i64()
+    }
+
+    let gathered = p.table.gather(flat_idx.view_of(), dt)?
+    defer gathered.free()
+    let emb_scaled = bmlx.ffi.mul(gathered, p.weight_scale)?
+    defer emb_scaled.free()
+    let emb = bmlx.ffi.reshape(emb_scaled, [b, s, hidden_size])?
+    defer emb.free()
+
+    let k_raw = p.key_proj.forward(emb)?
+    defer k_raw.free()
+    let k_norm = bmlx.ffi.qwen4_grouped_rmsnorm(k_raw, p.norm_key_scale, hc_count, hidden_size, eps)?
+    defer k_norm.free()
+    let keys = bmlx.ffi.reshape(k_norm, [b, s, hc_count, hidden_size])?
+    defer keys.free()
+
+    let values = p.value_proj.forward(emb)?
+    defer values.free()
+
+    let q_norm = bmlx.ffi.qwen4_grouped_rmsnorm(hidden_states, p.norm_query_scale, hc_count, hidden_size, eps)?
+    defer q_norm.free()
+    let queries = bmlx.ffi.reshape(q_norm, [b, s, hc_count, hidden_size])?
+    defer queries.free()
+
+    let kq = bmlx.ffi.mul(keys, queries)?
+    defer kq.free()
+    let gate_sum = bmlx.ffi.sum_axis(kq, -1, true)?
+    defer gate_sum.free()
+    let inv_sqrt_d: f32 = 1.0 / 45.254834 // 1 / sqrt(2048)
+    let gate_s = bmlx.ffi.mul_scalar(gate_sum, inv_sqrt_d)?
+    defer gate_s.free()
+
+    let g_abs = bmlx.ffi.abs_op(gate_s)?
+    defer g_abs.free()
+    let g_clamped = bmlx.ffi.maximum_scalar(g_abs, 1e-6)?
+    defer g_clamped.free()
+    let g_sqrt = bmlx.ffi.sqrt_op(g_clamped)?
+    defer g_sqrt.free()
+    let g_sign = bmlx.ffi.sign_op(gate_s)?
+    defer g_sign.free()
+    let g_signed = bmlx.ffi.mul(g_sign, g_sqrt)?
+    defer g_signed.free()
+    let g_sig = bmlx.ffi.sigmoid(g_signed)?
+    defer g_sig.free()
+
+    let val_exp = bmlx.ffi.expand_dims(values, -2)?
+    defer val_exp.free()
+    let gv_4d = bmlx.ffi.mul(g_sig, val_exp)?
+    defer gv_4d.free()
+    let gated_values = bmlx.ffi.reshape(gv_4d, [b, s, hc_dim])?
+    defer gated_values.free()
+
+    let normed = bmlx.ffi.qwen4_grouped_rmsnorm(gated_values, p.norm_conv_scale, hc_count, hidden_size, eps)?
+    defer normed.free()
+    if capture_normed {
+        let nr = normed.retain()?
+        let old_n = std.mem.replace(mut normed_out, .Some(move nr))
+        free_opt_t(move old_n)
+    }
+
+    // Short dilated depthwise conv1d (kernel=4, dilation=3, state_len=9)
+    let state_len = p.conv_state_len
+    let conv_in = match gdn_cache.ple_conv_state {
+        .Some(st) => bmlx.ffi.concat2(st, normed, 1)?,
+        .None => {
+            let z = bmlx.ffi.zeros([b, state_len, hc_dim], dt)?
+            defer z.free()
+            bmlx.ffi.concat2(z, normed, 1)?
+        },
+    }
+    defer conv_in.free()
+
+    let total_t = conv_in.dim(1)
+    let new_state = bmlx.ffi.slice(conv_in, [0, total_t - state_len, 0], [b, total_t, hc_dim], [1, 1, 1])?
+    let old_ple_st = std.mem.replace(mut gdn_cache.ple_conv_state, .Some(move new_state))
+    if move old_ple_st is .Some(t) { t.free() }
+
+    let conv_raw = bmlx.ffi.qwen4_depthwise_conv1d(conv_in, p.conv1d_weight, p.conv_dilation)?
+    defer conv_raw.free()
+    let conv_out = bmlx.ffi.silu(conv_raw)?
+    defer conv_out.free()
+
+    let delta = bmlx.ffi.add(gated_values, conv_out)?
+    defer delta.free()
+    bmlx.ffi.add(hidden_states, delta)?
+}
+
+pub fn PleWeights.forward(
+    p: PleWeights,
+    hidden_states: bmlx.ffi.Tensor,
+    tokens: [u32],
+    mut gdn_cache: bmlx.cache.GdnLayerCache,
+    hc_count: i32,
+    hidden_size: i32,
+    eps: f32,
+) -> bmlx.ffi.Tensor needs { bmlx.ffi.MlxC } fails { bmlx.ffi.MlxError } {
+    let dummy: Option<bmlx.ffi.Tensor> = .None
+    defer free_opt_t(move dummy)
+    p.forward_opt_normed(hidden_states, tokens, mut gdn_cache, hc_count, hidden_size, eps, false, mut dummy)?
+}
+
+/// Gated DeltaNet (`linear_attention`) layer weights.
+/// `in_proj_fused` merges `[in_proj_qkv; in_proj_z; in_proj_b; in_proj_a]` into ONE QMM `[12352, 2048]`.
+pub linear struct GdnWeights {
+    pub in_proj_fused: QLinear
+    pub out_proj: QLinear
+    pub conv1d_weight: bmlx.ffi.Tensor
+    pub a_log: bmlx.ffi.Tensor
+    pub dt_bias: bmlx.ffi.Tensor
+    pub norm_weight: bmlx.ffi.Tensor
+    pub num_k_heads: i32
+    pub num_v_heads: i32
+    pub head_k_dim: i32
+    pub head_v_dim: i32
+    pub conv_kernel: i32
+    pub eps: f32
+}
+
+pub fn GdnWeights.free(move g: GdnWeights) -> () needs { bmlx.ffi.MlxC } {
+    let GdnWeights {
+        in_proj_fused, out_proj,
+        conv1d_weight, a_log, dt_bias, norm_weight,
+        num_k_heads: _, num_v_heads: _, head_k_dim: _, head_v_dim: _, conv_kernel: _, eps: _,
+    } = move g
+    in_proj_fused.free()
+    out_proj.free()
+    conv1d_weight.free()
+    a_log.free()
+    dt_bias.free()
+    norm_weight.free()
+}
+
+pub fn GdnWeights.forward(
+    w: GdnWeights,
+    x: bmlx.ffi.Tensor,
+    mut c: bmlx.cache.GdnLayerCache,
+) -> bmlx.ffi.Tensor needs { bmlx.ffi.MlxC } fails { bmlx.ffi.MlxError } {
+    let fused = w.in_proj_fused.forward(x)?
+    defer fused.free()
+
+    let yz_flat = bmlx.ffi.qwen4_gdn_fused_run(
+        fused, mut c.conv_state, mut c.ssm_state,
+        w.conv1d_weight, w.a_log, w.dt_bias, w.norm_weight,
+    )?
+    defer yz_flat.free()
+
+    w.out_proj.forward(yz_flat)?
+}
+
+pub fn GdnWeights.forward_verify_native(
+    w: GdnWeights,
+    x: bmlx.ffi.Tensor,
+    mut c: bmlx.cache.GdnLayerCache,
+    mut qkv_win_out: Option<bmlx.ffi.Tensor>,
+    mut q_out: Option<bmlx.ffi.Tensor>,
+    mut k_out: Option<bmlx.ffi.Tensor>,
+    mut v_out: Option<bmlx.ffi.Tensor>,
+    mut g_out: Option<bmlx.ffi.Tensor>,
+    mut beta_out: Option<bmlx.ffi.Tensor>,
+) -> bmlx.ffi.Tensor needs { bmlx.ffi.MlxC } fails { bmlx.ffi.MlxError } {
+    let fused = w.in_proj_fused.forward(x)?
+    defer fused.free()
+    let s = fused.dim(1)
+    let qkv_win = bmlx.ffi.slice(fused, [0, 0, 0], [1, s, 8192], [1, 1, 1])?
+    let old_qw = std.mem.replace(mut qkv_win_out, .Some(move qkv_win))
+    free_opt_t(move old_qw)
+
+    let yz_flat = bmlx.ffi.qwen4_gdn_fused_verify_native(
+        fused, mut c.conv_state, mut c.ssm_state,
+        mut q_out, mut k_out, mut v_out, mut g_out, mut beta_out,
+        w.conv1d_weight, w.a_log, w.dt_bias, w.norm_weight,
+    )?
+    defer yz_flat.free()
+
+    w.out_proj.forward(yz_flat)?
+}
+
+/// Full Attention with Qwen Sparse Attention (QSA) indexer.
+/// `qkv_idx_fused` merges `[q_proj; k_proj; v_proj; index_qk_proj]` into ONE QMM `[9856, 2048]`.
+pub linear struct QsaWeights {
+    pub qkv_idx_fused: QLinear
+    pub o_proj: QLinear
+    pub q_norm_scale: bmlx.ffi.Tensor
+    pub k_norm_scale: bmlx.ffi.Tensor
+    pub index_q_norm_scale: bmlx.ffi.Tensor
+    pub index_k_norm_scale: bmlx.ffi.Tensor
+    pub num_heads: i32
+    pub num_kv_heads: i32
+    pub head_dim: i32
+    pub rotary_dims: i32
+    pub rope_theta: f32
+    pub indexer_n_heads: i32
+    pub indexer_head_dim: i32
+    pub indexer_compress_ratio: i32
+    pub indexer_block_topk: i32
+    pub eps: f32
+}
+
+pub fn QsaWeights.free(move a: QsaWeights) -> () needs { bmlx.ffi.MlxC } {
+    let QsaWeights {
+        qkv_idx_fused, o_proj, q_norm_scale, k_norm_scale,
+        index_q_norm_scale, index_k_norm_scale,
+        num_heads: _, num_kv_heads: _, head_dim: _, rotary_dims: _, rope_theta: _,
+        indexer_n_heads: _, indexer_head_dim: _, indexer_compress_ratio: _, indexer_block_topk: _, eps: _,
+    } = move a
+    qkv_idx_fused.free()
+    o_proj.free()
+    q_norm_scale.free()
+    k_norm_scale.free()
+    index_q_norm_scale.free()
+    index_k_norm_scale.free()
+}
+
+pub fn QsaWeights.forward(
+    w: QsaWeights,
+    x: bmlx.ffi.Tensor,
+    mut c: bmlx.cache.QsaLayerCache,
+) -> bmlx.ffi.Tensor needs { bmlx.ffi.MlxC } fails { bmlx.ffi.MlxError } {
+    let b = x.dim(0)
+    let s = x.dim(1)
+    let past_len = c.offset
+    let q_dim = w.num_heads * w.head_dim * 2
+    let kv_dim = w.num_kv_heads * w.head_dim
+    let idx_dim = (w.indexer_n_heads + 1) * w.indexer_head_dim
+    let fused_stride = q_dim + kv_dim * 2 + idx_dim
+
+    let fused = w.qkv_idx_fused.forward(x)?
+    defer fused.free()
+
+    // ONE fused Metal kernel replaces 18 ops: Q/K/V/IdxK split + Q/K RMSNorm(1+w) + NeoX RoPE + transpose!
+    let k_opt: Option<bmlx.ffi.Tensor> = .None
+    defer free_opt_t(move k_opt)
+    let v_opt: Option<bmlx.ffi.Tensor> = .None
+    defer free_opt_t(move v_opt)
+    let ik_opt: Option<bmlx.ffi.Tensor> = .None
+    defer free_opt_t(move ik_opt)
+    let q_rot = bmlx.ffi.qwen4_qsa_qkv_prep_into(
+        fused, w.q_norm_scale, w.k_norm_scale, past_len,
+        mut k_opt, mut v_opt, mut ik_opt,
+    )?
+    defer q_rot.free()
+
+    if k_opt is .Some(k_rot) && v_opt is .Some(v_t) {
+        c.update_kv(k_rot, v_t)?
+    } else {
+        fail bmlx.ffi.MlxError { op: "qsa_prep", message: "missing k/v" }
+    }
+    let key_len = c.offset
+    if ik_opt is .Some(raw_idx_k) {
+        c.update_indexer(raw_idx_k, past_len)?
+    } else {
+        fail bmlx.ffi.MlxError { op: "qsa_prep", message: "missing ik" }
+    }
+    c.update_pooled_indexer(w.index_k_norm_scale, w.indexer_compress_ratio, w.rotary_dims, w.rope_theta)?
+
+    // Slice active K, V from stepped cache
+    let k_act = match c.keys {
+        .Some(kb) => bmlx.ffi.slice(kb, [0, 0, 0, 0], [b, w.num_kv_heads, key_len, w.head_dim], [1, 1, 1, 1])?,
+        .None => fail bmlx.ffi.MlxError { op: "qsa_kv", message: "missing k cache" },
+    }
+    defer k_act.free()
+    let v_act = match c.values {
+        .Some(vb) => bmlx.ffi.slice(vb, [0, 0, 0, 0], [b, w.num_kv_heads, key_len, w.head_dim], [1, 1, 1, 1])?,
+        .None => fail bmlx.ffi.MlxError { op: "qsa_kv", message: "missing v cache" },
+    }
+    defer v_act.free()
+
+    let attn_scale: f32 = 0.0625 // 1 / sqrt(256)
+    let max_blocks = key_len / w.indexer_compress_ratio
+    let attn_out = if max_blocks > w.indexer_block_topk {
+        let pk_act = match c.pooled_index_keys {
+            .Some(pkb) => bmlx.ffi.slice(pkb, [0, 0, 0, 0], [b, 1, max_blocks, w.indexer_head_dim], [1, 1, 1, 1])?,
+            .None => fail bmlx.ffi.MlxError { op: "qsa_pk", message: "missing pooled_index_keys" },
+        }
+        defer pk_act.free()
+        bmlx.ffi.qwen4_qsa_sparse_sdpa(
+            q_rot, k_act, v_act,
+            fused, w.index_q_norm_scale, pk_act,
+            past_len, key_len, w.indexer_compress_ratio, w.indexer_block_topk,
+            w.rotary_dims, w.rope_theta, attn_scale,
+        )?
+    } else if s == 1 {
+        bmlx.ffi.fast_sdpa_none(q_rot, k_act, v_act, attn_scale)?
+    } else {
+        bmlx.ffi.fast_sdpa_causal(q_rot, k_act, v_act, attn_scale)?
+    }
+    defer attn_out.free()
+
+    let gated = bmlx.ffi.qwen4_qsa_gate_out(attn_out, fused, w.num_heads, w.head_dim, fused_stride)?
+    defer gated.free()
+    w.o_proj.forward(gated)?
+}
+
+/// Sparse MoE (256 experts top-8) + Shared Expert (`sw_gate_up` & `sh_gate_up` fused + 1-expert zero-copy views).
+pub linear struct MoeWeights {
+    pub router_weight: bmlx.ffi.Tensor
+    pub router_weight_t: bmlx.ffi.Tensor
+    pub sw_gate_up: QLinear
+    pub sw_gu_v1: QLinear
+    pub sw_down: QLinear
+    pub sw_dn_v1: QLinear
+    pub sh_gate_up: QLinear
+    pub sh_down: QLinear
+    pub sh_expert_gate: QLinear
+    pub top_k: i32
+    pub num_experts: i32
+}
+
+pub fn MoeWeights.free(move m: MoeWeights) -> () needs { bmlx.ffi.MlxC } {
+    let MoeWeights {
+        router_weight, router_weight_t, sw_gate_up, sw_gu_v1, sw_down, sw_dn_v1,
+        sh_gate_up, sh_down, sh_expert_gate, top_k: _, num_experts: _,
+    } = move m
+    router_weight.free()
+    router_weight_t.free()
+    sw_gu_v1.free()
+    sw_gate_up.free()
+    sw_dn_v1.free()
+    sw_down.free()
+    sh_gate_up.free()
+    sh_down.free()
+    sh_expert_gate.free()
+}
+
+pub fn MoeWeights.forward(
+    m: MoeWeights,
+    x: bmlx.ffi.Tensor,
+) -> bmlx.ffi.Tensor needs { bmlx.ffi.MlxC } fails { bmlx.ffi.MlxError } {
+    let s = x.dim(1)
+    if s <= 8 && m.sw_gate_up.bits == 4 && m.sw_down.bits == 4 && m.sh_gate_up.bits == 8 && m.sh_gate_up.group_size == 128 && m.sh_down.bits == 8 && m.sh_down.group_size == 128 && m.sh_expert_gate.bits == 8 && m.sh_expert_gate.group_size == 64 {
+        return bmlx.ffi.qwen4_moe_v3_fused(
+            x, m.router_weight,
+            m.sw_gu_v1.weight, m.sw_gu_v1.scales, m.sw_gu_v1.biases,
+            m.sw_dn_v1.weight, m.sw_dn_v1.scales, m.sw_dn_v1.biases,
+            m.sh_gate_up.weight, m.sh_gate_up.scales, m.sh_gate_up.biases,
+            m.sh_down.weight, m.sh_down.scales, m.sh_down.biases,
+            m.sh_expert_gate.weight, m.sh_expert_gate.scales, m.sh_expert_gate.biases,
+        )?
+    }
+    let logits = bmlx.ffi.matmul(x, m.router_weight_t)?
+    defer logits.free()
+
+    // Shared expert: fused gate+up QMM -> fused SwiGLU -> down -> expert gate
+    let sh_gu = m.sh_gate_up.forward(x)?
+    defer sh_gu.free()
+    let sh_act = bmlx.ffi.qwen4_swiglu_fused(sh_gu)?
+    defer sh_act.free()
+    let sh_y = m.sh_down.forward(sh_act)?
+    defer sh_y.free()
+    let sh_gate_raw = m.sh_expert_gate.forward(x)?
+    defer sh_gate_raw.free()
+
+    // Fused router softmax+top8 + fused gate_up gather_qmm + SwiGLU + down gather_qmm + combine!
+    bmlx.ffi.qwen4_moe_routed_full_gu(
+        x, logits,
+        m.sw_gate_up.weight, m.sw_gate_up.scales, m.sw_gate_up.biases, m.sw_gate_up.group_size, m.sw_gate_up.bits,
+        m.sw_down.weight, m.sw_down.scales, m.sw_down.biases, m.sw_down.group_size, m.sw_down.bits,
+        sh_y, sh_gate_raw,
+    )?
+}
+
+pub linear enum AttnBlock {
+    Gdn(GdnWeights)
+    Qsa(QsaWeights)
+}
+
+pub fn AttnBlock.free(move a: AttnBlock) -> () needs { bmlx.ffi.MlxC } {
+    match move a {
+        .Gdn(g) => g.free(),
+        .Qsa(q) => q.free(),
+    }
+}
+
+pub linear struct DecoderLayer {
+    pub ple: Option<PleWeights>
+    pub attn_hc: HyperConnection
+    pub attn: AttnBlock
+    pub mlp_hc: HyperConnection
+    pub mlp: MoeWeights
+}
+
+pub fn DecoderLayer.free(move l: DecoderLayer) -> () needs { bmlx.ffi.MlxC } {
+    let DecoderLayer { ple, attn_hc, attn, mlp_hc, mlp } = move l
+    if move ple is .Some(p) { p.free() }
+    attn_hc.free()
+    attn.free()
+    mlp_hc.free()
+    mlp.free()
+}
+
+pub linear struct Qwen4Model {
+    pub cfg: bmlx.core.Qwen4Config
+    pub embed_tokens: QLinear
+    pub layers: Vec<DecoderLayer>
+    pub final_mixer: HyperConnection
+    pub lm_head: QLinear
+    pub drafter: Option<DFlash2Drafter>
+}
+
+pub fn Qwen4Model.free(move m: Qwen4Model) -> () needs { bmlx.ffi.MlxC } {
+    let Qwen4Model { cfg: _, embed_tokens, layers, final_mixer, lm_head, drafter } = move m
+    embed_tokens.free()
+    Vec.drain_with(move layers) { move l => l.free() }
+    final_mixer.free()
+    lm_head.free()
+    if move drafter is .Some(d) { d.free() }
+}
+
+// ---------- Weight loader ----------
+
+priv linear struct ShardBank {
+    pub files: Vec<str>
+    pub maps: Vec<bmlx.ffi.SafeMap>
+    pub weight_to_file: Map<str, u64>
+}
+
+priv fn ShardBank.free(move sb: ShardBank) -> () needs { bmlx.ffi.MlxC } {
+    let ShardBank { files: _, maps, weight_to_file: _ } = move sb
+    Vec.drain_with(move maps) { move m => m.free() }
+}
+
+priv fn ShardBank.get(sb: ShardBank, key: str) -> bmlx.ffi.Tensor needs { bmlx.ffi.MlxC } fails { bmlx.ffi.MlxError } {
+    if sb.weight_to_file.get_view(key) is .Some(idx_v) {
+        let idx = idx_v
+        sb.maps[idx].get(key)?
+    } else {
+        fail bmlx.ffi.MlxError { op: "shard_get", message: "missing tensor: $key" }
+    }
+}
+
+priv fn load_qlinear(
+    sb: ShardBank,
+    cfg: bmlx.core.Qwen4Config,
+    prefix: str,
+) -> QLinear needs { bmlx.ffi.MlxC } fails { bmlx.ffi.MlxError } {
+    let q = cfg.quant_for(prefix)
+    let w = sb.get("$prefix.weight")?
+    errdefer w.free()
+    let s = sb.get("$prefix.scales")?
+    errdefer s.free()
+    let b = sb.get("$prefix.biases")?
+    QLinear { weight: move w, scales: move s, biases: move b, bits: q.bits, group_size: q.group_size }
+}
+
+/// Precomputes `1.0 + weight.astype(f32)` once at load time (zero per-step overhead).
+priv fn load_rmsnorm_1plus_scale(
+    sb: ShardBank,
+    key: str,
+) -> bmlx.ffi.Tensor needs { bmlx.ffi.MlxC } fails { bmlx.ffi.MlxError } {
+    let raw = sb.get(key)?
+    defer raw.free()
+    let wf = bmlx.ffi.astype(raw, bmlx.ffi.DTYPE_FLOAT32)?
+    defer wf.free()
+    let sc = bmlx.ffi.add_scalar(wf, 1.0)?
+    errdefer sc.free()
+    bmlx.ffi.eval_one(sc)?
+    move sc
+}
+
+/// Concatenates two compatible QLinears (same bits & group_size) along `axis` at load time.
+priv fn fuse_qlinear2_axis(
+    move a: QLinear,
+    move b: QLinear,
+    axis: i32,
+) -> QLinear needs { bmlx.ffi.MlxC } fails { bmlx.ffi.MlxError } {
+    defer a.free()
+    defer b.free()
+    let w = bmlx.ffi.concat2(a.weight, b.weight, axis)?
+    errdefer w.free()
+    let s = bmlx.ffi.concat2(a.scales, b.scales, axis)?
+    errdefer s.free()
+    let bi = bmlx.ffi.concat2(a.biases, b.biases, axis)?
+    errdefer bi.free()
+    let hs: [u64; 3] = [w.raw_id(), s.raw_id(), bi.raw_id()]
+    bmlx.ffi.eval_raw(hs)?
+    QLinear { weight: move w, scales: move s, biases: move bi, bits: a.bits, group_size: a.group_size }
+}
+
+priv fn fuse_qlinear2(
+    move a: QLinear,
+    move b: QLinear,
+) -> QLinear needs { bmlx.ffi.MlxC } fails { bmlx.ffi.MlxError } {
+    fuse_qlinear2_axis(move a, move b, 0)?
+}
+
+/// Concatenates four compatible QLinears (same bits & group_size) along axis 0 at load time.
+priv fn fuse_qlinear4(
+    move a: QLinear,
+    move b: QLinear,
+    move c: QLinear,
+    move d: QLinear,
+) -> QLinear needs { bmlx.ffi.MlxC } fails { bmlx.ffi.MlxError } {
+    defer a.free()
+    defer b.free()
+    defer c.free()
+    defer d.free()
+    let w = bmlx.ffi.concat4(a.weight, b.weight, c.weight, d.weight, 0)?
+    errdefer w.free()
+    let s = bmlx.ffi.concat4(a.scales, b.scales, c.scales, d.scales, 0)?
+    errdefer s.free()
+    let bi = bmlx.ffi.concat4(a.biases, b.biases, c.biases, d.biases, 0)?
+    errdefer bi.free()
+    let hs: [u64; 3] = [w.raw_id(), s.raw_id(), bi.raw_id()]
+    bmlx.ffi.eval_raw(hs)?
+    QLinear { weight: move w, scales: move s, biases: move bi, bits: a.bits, group_size: a.group_size }
+}
+
+priv fn load_hyper_connection(
+    sb: ShardBank,
+    cfg: bmlx.core.Qwen4Config,
+    prefix: str,
+    use_combine: bool,
+) -> HyperConnection needs { bmlx.ffi.MlxC } fails { bmlx.ffi.MlxError } {
+    let hc_norm_scale = load_rmsnorm_1plus_scale(sb, "$prefix.hc_norm.weight")?
+    errdefer hc_norm_scale.free()
+    let down = load_qlinear(sb, cfg, "$prefix.input_mix_weight_down")?
+    let lowrank = down.weight.dim(0)
+    let down_inj = if use_combine {
+        let bi = try { load_qlinear(sb, cfg, "$prefix.block_inject_weight")? } catch {
+            e => {
+                down.free()
+                fail e
+            }
+        }
+        fuse_qlinear2(move down, move bi)?
+    } else {
+        move down
+    }
+    errdefer down_inj.free()
+    let up = load_qlinear(sb, cfg, "$prefix.input_mix_weight_up")?
+    HyperConnection {
+        hc_norm_scale: move hc_norm_scale,
+        down_inj: move down_inj,
+        up: move up,
+        lowrank,
+        has_combine: use_combine,
+        hc_count: cfg.hc_count,
+        hidden_size: cfg.hidden_size,
+        eps: cfg.rms_norm_eps,
+    }
+}
+
+priv fn load_ple(
+    sb: ShardBank,
+    model_dir: str,
+    cfg: bmlx.core.Qwen4Config,
+    layer_idx: i32,
+) -> PleWeights needs { bmlx.ffi.MlxC } fails { bmlx.ffi.MlxError } {
+    let pfx = "language_model.model.layers.$layer_idx.ple"
+    let head_dim = (cfg.ple_embed_dim / (cfg.heads_per_ngram * (cfg.ngram_size - 1))).to_u32()
+    let table = bmlx.ffi.ple_open(model_dir, layer_idx.to_u32(), cfg.split_ngram_parts.to_u32(), head_dim)?
+    errdefer table.close()
+
+    let weight_scale = sb.get("$pfx.ple_embedding.ngram_embedding.weight_scale")?
+    errdefer weight_scale.free()
+
+    let mult_t = sb.get("$pfx.ple_embedding.layer_multipliers")?
+    defer mult_t.free()
+    let mult_arr: [i64; 3] = [0, 0, 0]
+    bmlx.ffi.copy_i64(mult_t, mut mult_arr)?
+
+    let vs_t = sb.get("$pfx.ple_embedding.ngram_heads_vocab_sizes")?
+    defer vs_t.free()
+    let vs_vec: Vec<i64> = Vec.with_capacity<i64>(16)
+    for _ in 0..16u64 { vs_vec.push(0) }
+    bmlx.ffi.copy_i64(vs_t, mut vs_vec.slice_mut(0, 16))?
+
+    let off_t = sb.get("$pfx.ple_embedding.ngram_heads_offsets")?
+    defer off_t.free()
+    let off_vec: Vec<i64> = Vec.with_capacity<i64>(16)
+    for _ in 0..16u64 { off_vec.push(0) }
+    bmlx.ffi.copy_i64(off_t, mut off_vec.slice_mut(0, 16))?
+
+    let key_proj = load_qlinear(sb, cfg, "$pfx.key_proj")?
+    errdefer key_proj.free()
+    let value_proj = load_qlinear(sb, cfg, "$pfx.value_proj")?
+    errdefer value_proj.free()
+    let norm_key_scale = load_rmsnorm_1plus_scale(sb, "$pfx.norm_key.weight")?
+    errdefer norm_key_scale.free()
+    let norm_query_scale = load_rmsnorm_1plus_scale(sb, "$pfx.norm_query.weight")?
+    errdefer norm_query_scale.free()
+    let norm_conv_scale = load_rmsnorm_1plus_scale(sb, "$pfx.norm_conv.weight")?
+    errdefer norm_conv_scale.free()
+    let conv1d_weight = sb.get("$pfx.conv1d.weight")?
+    let dilation = cfg.ngram_size
+    let state_len = (cfg.ple_conv_kernel_size - 1) * dilation
+
+    PleWeights {
+        table: move table,
+        weight_scale: move weight_scale,
+        multipliers: mult_arr,
+        head_vocab_sizes: move vs_vec,
+        head_offsets: move off_vec,
+        key_proj: move key_proj,
+        value_proj: move value_proj,
+        norm_key_scale: move norm_key_scale,
+        norm_query_scale: move norm_query_scale,
+        norm_conv_scale: move norm_conv_scale,
+        conv1d_weight: move conv1d_weight,
+        conv_dilation: dilation,
+        conv_state_len: state_len,
+        eos_id: cfg.eos_token_id.to_i64(),
+    }
+}
+
+priv fn load_gdn(
+    sb: ShardBank,
+    cfg: bmlx.core.Qwen4Config,
+    layer_idx: i32,
+) -> GdnWeights needs { bmlx.ffi.MlxC } fails { bmlx.ffi.MlxError } {
+    let pfx = "language_model.model.layers.$layer_idx.linear_attn"
+    let in_proj_fused = {
+        let qkv = load_qlinear(sb, cfg, "$pfx.in_proj_qkv")?
+        let z = try { load_qlinear(sb, cfg, "$pfx.in_proj_z")? } catch { e => { qkv.free(); fail e } }
+        let b = try { load_qlinear(sb, cfg, "$pfx.in_proj_b")? } catch { e => { qkv.free(); z.free(); fail e } }
+        let a = try { load_qlinear(sb, cfg, "$pfx.in_proj_a")? } catch { e => { qkv.free(); z.free(); b.free(); fail e } }
+        fuse_qlinear4(move qkv, move z, move b, move a)?
+    }
+    errdefer in_proj_fused.free()
+    let out_proj = load_qlinear(sb, cfg, "$pfx.out_proj")?
+    errdefer out_proj.free()
+    let conv1d_weight = sb.get("$pfx.conv1d.weight")?
+    errdefer conv1d_weight.free()
+    let a_log = sb.get("$pfx.A_log")?
+    errdefer a_log.free()
+    let dt_bias = sb.get("$pfx.dt_bias")?
+    errdefer dt_bias.free()
+    let norm_weight = sb.get("$pfx.norm.weight")?
+    GdnWeights {
+        in_proj_fused: move in_proj_fused,
+        out_proj: move out_proj,
+        conv1d_weight: move conv1d_weight,
+        a_log: move a_log,
+        dt_bias: move dt_bias,
+        norm_weight: move norm_weight,
+        num_k_heads: cfg.linear_num_key_heads,
+        num_v_heads: cfg.linear_num_value_heads,
+        head_k_dim: cfg.linear_key_head_dim,
+        head_v_dim: cfg.linear_value_head_dim,
+        conv_kernel: cfg.linear_conv_kernel_dim,
+        eps: cfg.rms_norm_eps,
+    }
+}
+
+priv fn load_qsa(
+    sb: ShardBank,
+    cfg: bmlx.core.Qwen4Config,
+    layer_idx: i32,
+) -> QsaWeights needs { bmlx.ffi.MlxC } fails { bmlx.ffi.MlxError } {
+    let pfx = "language_model.model.layers.$layer_idx.self_attn"
+    let qkv_idx_fused = {
+        let q_proj = load_qlinear(sb, cfg, "$pfx.q_proj")?
+        let k_proj = try { load_qlinear(sb, cfg, "$pfx.k_proj")? } catch { e => { q_proj.free(); fail e } }
+        let v_proj = try { load_qlinear(sb, cfg, "$pfx.v_proj")? } catch { e => { q_proj.free(); k_proj.free(); fail e } }
+        let idx_proj = try { load_qlinear(sb, cfg, "$pfx.indexer.index_qk_proj")? } catch { e => { q_proj.free(); k_proj.free(); v_proj.free(); fail e } }
+        fuse_qlinear4(move q_proj, move k_proj, move v_proj, move idx_proj)?
+    }
+    errdefer qkv_idx_fused.free()
+    let o_proj = load_qlinear(sb, cfg, "$pfx.o_proj")?
+    errdefer o_proj.free()
+    let q_norm_scale = load_rmsnorm_1plus_scale(sb, "$pfx.q_norm.weight")?
+    errdefer q_norm_scale.free()
+    let k_norm_scale = load_rmsnorm_1plus_scale(sb, "$pfx.k_norm.weight")?
+    errdefer k_norm_scale.free()
+    let index_q_norm_scale = load_rmsnorm_1plus_scale(sb, "$pfx.indexer.q_layernorm.weight")?
+    errdefer index_q_norm_scale.free()
+    let index_k_norm_scale = load_rmsnorm_1plus_scale(sb, "$pfx.indexer.k_layernorm.weight")?
+    QsaWeights {
+        qkv_idx_fused: move qkv_idx_fused,
+        o_proj: move o_proj,
+        q_norm_scale: move q_norm_scale,
+        k_norm_scale: move k_norm_scale,
+        index_q_norm_scale: move index_q_norm_scale,
+        index_k_norm_scale: move index_k_norm_scale,
+        num_heads: cfg.num_attention_heads,
+        num_kv_heads: cfg.num_key_value_heads,
+        head_dim: cfg.head_dim,
+        rotary_dims: cfg.rotary_dims,
+        rope_theta: cfg.rope_theta,
+        indexer_n_heads: cfg.indexer_n_heads,
+        indexer_head_dim: cfg.indexer_head_dim,
+        indexer_compress_ratio: cfg.indexer_compress_ratio,
+        indexer_block_topk: cfg.indexer_budget / cfg.indexer_compress_ratio,
+        eps: cfg.rms_norm_eps,
+    }
+}
+
+priv fn slice_expert0_view(q: QLinear) -> QLinear needs { bmlx.ffi.MlxC } fails { bmlx.ffi.MlxError } {
+    bmlx.ffi.eval_raw([q.weight.raw_id(), q.scales.raw_id(), q.biases.raw_id()])?
+    let w1 = bmlx.ffi.slice(q.weight, [0, 0, 0], [1, q.weight.dim(1), q.weight.dim(2)], [1, 1, 1])?
+    errdefer w1.free()
+    let s1 = bmlx.ffi.slice(q.scales, [0, 0, 0], [1, q.scales.dim(1), q.scales.dim(2)], [1, 1, 1])?
+    errdefer s1.free()
+    let b1 = bmlx.ffi.slice(q.biases, [0, 0, 0], [1, q.biases.dim(1), q.biases.dim(2)], [1, 1, 1])?
+    QLinear { weight: move w1, scales: move s1, biases: move b1, bits: q.bits, group_size: q.group_size }
+}
+
+priv fn load_moe(
+    sb: ShardBank,
+    cfg: bmlx.core.Qwen4Config,
+    layer_idx: i32,
+) -> MoeWeights needs { bmlx.ffi.MlxC } fails { bmlx.ffi.MlxError } {
+    let pfx = "language_model.model.layers.$layer_idx.mlp"
+    let router_raw = sb.get("$pfx.gate.weight")?
+    errdefer router_raw.free()
+    let router_weight_t = {
+        let router_t = bmlx.ffi.transpose(router_raw, [1, 0])?
+        defer router_t.free()
+        bmlx.ffi.contiguous(router_t)?
+    }
+    errdefer router_weight_t.free()
+    bmlx.ffi.eval_raw([router_raw.raw_id(), router_weight_t.raw_id()])?
+
+    let sw_gate_up = {
+        let sw_gate = load_qlinear(sb, cfg, "$pfx.switch_mlp.gate_proj")?
+        let sw_up = try { load_qlinear(sb, cfg, "$pfx.switch_mlp.up_proj")? } catch { e => { sw_gate.free(); fail e } }
+        fuse_qlinear2_axis(move sw_gate, move sw_up, 1)?
+    }
+    errdefer sw_gate_up.free()
+    let sw_gu_v1 = slice_expert0_view(sw_gate_up)?
+    errdefer sw_gu_v1.free()
+    let sw_down = load_qlinear(sb, cfg, "$pfx.switch_mlp.down_proj")?
+    errdefer sw_down.free()
+    let sw_dn_v1 = slice_expert0_view(sw_down)?
+    errdefer sw_dn_v1.free()
+    let sh_gate_up = {
+        let sh_gate = load_qlinear(sb, cfg, "$pfx.shared_expert.gate_proj")?
+        let sh_up = try { load_qlinear(sb, cfg, "$pfx.shared_expert.up_proj")? } catch { e => { sh_gate.free(); fail e } }
+        fuse_qlinear2(move sh_gate, move sh_up)?
+    }
+    errdefer sh_gate_up.free()
+    let sh_down = load_qlinear(sb, cfg, "$pfx.shared_expert.down_proj")?
+    errdefer sh_down.free()
+    let sh_expert_gate = load_qlinear(sb, cfg, "$pfx.shared_expert_gate")?
+
+    MoeWeights {
+        router_weight: move router_raw,
+        router_weight_t: move router_weight_t,
+        sw_gate_up: move sw_gate_up,
+        sw_gu_v1: move sw_gu_v1,
+        sw_down: move sw_down,
+        sw_dn_v1: move sw_dn_v1,
+        sh_gate_up: move sh_gate_up,
+        sh_down: move sh_down,
+        sh_expert_gate: move sh_expert_gate,
+        top_k: cfg.num_experts_per_tok,
+        num_experts: cfg.num_experts,
+    }
+}
+
+pub fn load_qwen4_model(
+    model_dir: str,
+) -> Qwen4Model needs { bmlx.ffi.MlxC, std.sys.Fs } fails { bmlx.ffi.MlxError, std.sys.IoError, std.json.Bad, bmlx.core.EngineError } {
+    load_qwen4_model_opts(model_dir, true)?
+}
+
+pub fn load_qwen4_model_opts(
+    model_dir: str,
+    enable_drafter: bool,
+) -> Qwen4Model needs { bmlx.ffi.MlxC, std.sys.Fs } fails { bmlx.ffi.MlxError, std.sys.IoError, std.json.Bad, bmlx.core.EngineError } {
+    bmlx.ffi.init_gpu()?
+    // Set wired limit to 80 GiB on 96 GB M3 Ultra for zero paging
+    bmlx.ffi.set_wired_limit(80u64 * 1024u64 * 1024u64 * 1024u64)
+
+    let cfg_bytes = std.sys.Fs.read("$model_dir/config.json")?
+    let cfg = bmlx.core.parse_qwen4_config(cfg_bytes.view_of())?
+
+    let idx_bytes = std.sys.Fs.read("$model_dir/model.safetensors.index.json")?
+    let root = std.json.Cursor.new(idx_bytes.view_of())
+    let wm_cur = root.field("weight_map")?
+
+    let files: Vec<str> = Vec.new<str>()
+    let file_to_idx: Map<str, u64> = Map.new()
+    let weight_to_file: Map<str, u64> = Map.new()
+
+    while wm_cur.next_field()? is .Some(f) {
+        let k = std.text.from_utf8_slice(f.key_raw) ?? ""
+        // Only index language_model tensors (skip vision_tower, mtp, and 128 PLE shards loaded via mmap)
+        if k.starts_with("language_model.") && !k.contains(".ngram_embedding.shards.") {
+            let fname = f.value.as_str()?
+            let fidx: u64 = match file_to_idx.get_cloned(fname) {
+                .Some(i) => i,
+                .None => {
+                    let ni = files.len()
+                    files.push(fname.clone())
+                    file_to_idx.insert(fname.clone(), ni)
+                    ni
+                },
+            }
+            weight_to_file.insert(move k, fidx)
+        }
+    }
+
+    let sb = {
+        let maps: Vec<bmlx.ffi.SafeMap> = Vec.new_linear<bmlx.ffi.SafeMap>()
+        errdefer Vec.drain_with(move maps) { move m => m.free() }
+        for fname in files {
+            let m = bmlx.ffi.load_safetensors("$model_dir/$fname")?
+            maps.push_linear(move m)
+        }
+        ShardBank { files: move files, maps: move maps, weight_to_file: move weight_to_file }
+    }
+    defer sb.free()
+
+    let embed_tokens = load_qlinear(sb, cfg, "language_model.model.embed_tokens")?
+    errdefer embed_tokens.free()
+
+    let layers: Vec<DecoderLayer> = Vec.new_linear<DecoderLayer>()
+    errdefer Vec.drain_with(move layers) { move l => l.free() }
+
+    let n_layers = cfg.num_hidden_layers
+    for i in 0..n_layers.to_u64() {
+        let li = i.to_i32()
+        let pfx = "language_model.model.layers.$li"
+        let ple: Option<PleWeights> = if li == cfg.ple_layer_idx {
+            .Some(load_ple(sb, model_dir, cfg, li)?)
+        } else {
+            .None
+        }
+        errdefer {
+            if move ple is .Some(p) { p.free() }
+        }
+        let attn_hc = load_hyper_connection(sb, cfg, "$pfx.attn_hyper_connection", true)?
+        errdefer attn_hc.free()
+        let attn: AttnBlock = if cfg.layer_is_linear[i] {
+            AttnBlock.Gdn(load_gdn(sb, cfg, li)?)
+        } else {
+            AttnBlock.Qsa(load_qsa(sb, cfg, li)?)
+        }
+        errdefer attn.free()
+        let mlp_hc = load_hyper_connection(sb, cfg, "$pfx.mlp_hyper_connection", true)?
+        errdefer mlp_hc.free()
+        let mlp = load_moe(sb, cfg, li)?
+        layers.push_linear(DecoderLayer {
+            ple: move ple,
+            attn_hc: move attn_hc,
+            attn: move attn,
+            mlp_hc: move mlp_hc,
+            mlp: move mlp,
+        })
+    }
+
+    let final_mixer = load_hyper_connection(sb, cfg, "language_model.model.hyper_connection_mixer", false)?
+    errdefer final_mixer.free()
+    let lm_head = load_qlinear(sb, cfg, "language_model.lm_head")?
+    errdefer lm_head.free()
+    let drafter: Option<DFlash2Drafter> = if enable_drafter {
+        try_load_dflash2(model_dir)?
+    } else {
+        .None
+    }
+    bmlx.ffi.v3_prewarm()
+
+    Qwen4Model {
+        cfg: move cfg,
+        embed_tokens: move embed_tokens,
+        layers: move layers,
+        final_mixer: move final_mixer,
+        lm_head: move lm_head,
+        drafter: move drafter,
+    }
+}
+
+priv linear struct GdnRollbackSlot {
+    pub layer_idx: u64
+    pub prev_conv: Option<bmlx.ffi.Tensor>
+    pub prev_ssm: Option<bmlx.ffi.Tensor>
+    pub qkv_win: Option<bmlx.ffi.Tensor>
+    pub q: Option<bmlx.ffi.Tensor>
+    pub k: Option<bmlx.ffi.Tensor>
+    pub v: Option<bmlx.ffi.Tensor>
+    pub g: Option<bmlx.ffi.Tensor>
+    pub beta: Option<bmlx.ffi.Tensor>
+}
+
+priv fn GdnRollbackSlot.free(move s: GdnRollbackSlot) -> () needs { bmlx.ffi.MlxC } {
+    let GdnRollbackSlot { layer_idx: _, prev_conv, prev_ssm, qkv_win, q, k, v, g, beta } = move s
+    free_opt_t(move prev_conv)
+    free_opt_t(move prev_ssm)
+    free_opt_t(move qkv_win)
+    free_opt_t(move q)
+    free_opt_t(move k)
+    free_opt_t(move v)
+    free_opt_t(move g)
+    free_opt_t(move beta)
+}
+
+priv struct QsaOffsetMark {
+    pub layer_idx: u64
+    pub prev_offset: i32
+}
+
+priv linear struct VerifyRollback {
+    pub qsa_marks: Vec<QsaOffsetMark>
+    pub gdn_slots: Vec<GdnRollbackSlot>
+    pub ple_layer_idx: i32
+    pub prev_ple0: i64
+    pub prev_ple1: i64
+    pub prev_ple_conv: Option<bmlx.ffi.Tensor>
+    pub ple_normed: Option<bmlx.ffi.Tensor>
+}
+
+priv fn VerifyRollback.new() -> VerifyRollback {
+    VerifyRollback {
+        qsa_marks: Vec.new<QsaOffsetMark>(),
+        gdn_slots: Vec.new_linear<GdnRollbackSlot>(),
+        ple_layer_idx: -1,
+        prev_ple0: 0,
+        prev_ple1: 0,
+        prev_ple_conv: .None,
+        ple_normed: .None,
+    }
+}
+
+priv fn VerifyRollback.free(move rb: VerifyRollback) -> () needs { bmlx.ffi.MlxC } {
+    let VerifyRollback { qsa_marks: _, gdn_slots, ple_layer_idx: _, prev_ple0: _, prev_ple1: _, prev_ple_conv, ple_normed } = move rb
+    Vec.drain_with(move gdn_slots) { move s => s.free() }
+    free_opt_t(move prev_ple_conv)
+    free_opt_t(move ple_normed)
+}
+
+priv fn free_opt_rb(move o: Option<VerifyRollback>) -> () needs { bmlx.ffi.MlxC } {
+    if move o is .Some(rb) { rb.free() }
+}
+
+/// Applies O(1) exact lossless cache rollback when speculative verify commits `n_commit < verify_len` tokens.
+priv fn rollback_sequence_cache(
+    mut cache: bmlx.cache.SequenceCache,
+    move rb: VerifyRollback,
+    verify_tokens: [u32],
+    n_commit: i32,
+) -> () needs { bmlx.ffi.MlxC } fails { bmlx.ffi.MlxError } {
+    let VerifyRollback { qsa_marks, gdn_slots, ple_layer_idx, prev_ple0: _, prev_ple1, prev_ple_conv, ple_normed } = move rb
+    defer Vec.drain_with(move gdn_slots) { move s => s.free() }
+    defer free_opt_t(move prev_ple_conv)
+    defer free_opt_t(move ple_normed)
+
+    // 1. QSA layers: O(1) integer offset & pooled_blocks rewind (zero copy!)
+    for mk in qsa_marks {
+        let qsa_c = cache.take_qsa(mk.layer_idx)?
+        let new_off = mk.prev_offset + n_commit
+        qsa_c.offset = new_off
+        let new_pb = new_off / 4
+        if new_pb < qsa_c.pooled_blocks {
+            qsa_c.pooled_blocks = new_pb
+        }
+        cache.put_qsa(mk.layer_idx, move qsa_c)
+    }
+
+    // 2. GDN layers: replay native fast_gated_delta_update on only [0..n_commit] + exact 3-token conv_state slice!
+    while (try Vec.pop_linear(mut gdn_slots)) is .Ok(slot) {
+        let GdnRollbackSlot { layer_idx, prev_conv, prev_ssm, qkv_win, q, k, v, g, beta } = move slot
+        defer free_opt_t(move prev_conv)
+        defer free_opt_t(move prev_ssm)
+        defer free_opt_t(move qkv_win)
+        defer free_opt_t(move q)
+        defer free_opt_t(move k)
+        defer free_opt_t(move v)
+        defer free_opt_t(move g)
+        defer free_opt_t(move beta)
+
+        let gdn_c = cache.take_gdn(layer_idx)?
+        let ok_res = try {
+            // Replay native fast_gated_delta_update on [0..n_commit] from prev_ssm
+            let restore_ssm = std.mem.replace(mut prev_ssm, .None)
+            let old_s = std.mem.replace(mut gdn_c.ssm_state, move restore_ssm)
+            free_opt_t(move old_s)
+            if q is .Some(qt) && k is .Some(kt) && v is .Some(vt) && g is .Some(gt) && beta is .Some(bt) {
+                let qs = bmlx.ffi.slice(qt, [0, 0, 0, 0], [1, n_commit, 16, 128], [1, 1, 1, 1])?
+                defer qs.free()
+                let ks = bmlx.ffi.slice(kt, [0, 0, 0, 0], [1, n_commit, 16, 128], [1, 1, 1, 1])?
+                defer ks.free()
+                let vs = bmlx.ffi.slice(vt, [0, 0, 0, 0], [1, n_commit, 32, 128], [1, 1, 1, 1])?
+                defer vs.free()
+                let gs = bmlx.ffi.slice(gt, [0, 0, 0], [1, n_commit, 32], [1, 1, 1])?
+                defer gs.free()
+                let bs = bmlx.ffi.slice(bt, [0, 0, 0], [1, n_commit, 32], [1, 1, 1])?
+                defer bs.free()
+                let y_drop = bmlx.ffi.fast_gated_delta_step(qs, ks, vs, gs, bs, mut gdn_c.ssm_state, 32, 128, 128)?
+                y_drop.free()
+            }
+
+            if qkv_win is .Some(qwt) {
+                let base_conv = if prev_conv is .Some(pc) {
+                    pc.retain()?
+                } else {
+                    bmlx.ffi.zeros([1, 3, 8192], qwt.dtype())?
+                }
+                defer base_conv.free()
+                let joined = bmlx.ffi.concat2(base_conv, qwt, 1)?
+                defer joined.free()
+                let new_conv = bmlx.ffi.slice(joined, [0, n_commit, 0], [1, n_commit + 3, 8192], [1, 1, 1])?
+                let old_c = std.mem.replace(mut gdn_c.conv_state, .Some(move new_conv))
+                free_opt_t(move old_c)
+            }
+        } catch {
+            e => {
+                cache.put_gdn(layer_idx, move gdn_c)
+                fail e
+            }
+        }
+        let _ = ok_res
+        cache.put_gdn(layer_idx, move gdn_c)
+    }
+
+    // 3. PLE layer (layer 1): exact 2-token history + 9-token dilated conv state!
+    if ple_layer_idx >= 0 {
+        let pli = ple_layer_idx.to_u64()
+        let gdn_c = cache.take_gdn(pli)?
+        let ok_ple = try {
+            let nc = n_commit.to_u64()
+            if nc >= 2 {
+                gdn_c.ple_prev0 = verify_tokens[nc - 2].to_i64()
+                gdn_c.ple_prev1 = verify_tokens[nc - 1].to_i64()
+            } else if nc == 1 {
+                gdn_c.ple_prev0 = prev_ple1
+                gdn_c.ple_prev1 = verify_tokens[0].to_i64()
+            }
+            if ple_normed is .Some(pn) {
+                let base_pc = if prev_ple_conv is .Some(pc) {
+                    pc.retain()?
+                } else {
+                    bmlx.ffi.zeros([1, 9, pn.dim(2)], pn.dtype())?
+                }
+                defer base_pc.free()
+                let joined = bmlx.ffi.concat2(base_pc, pn, 1)?
+                defer joined.free()
+                let new_pc = bmlx.ffi.slice(joined, [0, n_commit, 0], [1, n_commit + 9, pn.dim(2)], [1, 1, 1])?
+                let old_pc = std.mem.replace(mut gdn_c.ple_conv_state, .Some(move new_pc))
+                free_opt_t(move old_pc)
+            }
+        } catch {
+            e => {
+                cache.put_gdn(pli, move gdn_c)
+                fail e
+            }
+        }
+        let _ = ok_ple
+        cache.put_gdn(pli, move gdn_c)
+    }
+}
+
+/// Unified forward pass supporting:
+/// - Standard prefill/AR decode (`need_all_logits=false, capture_dflash=false, verify_rollback=false`)
+/// - Prefill last-chunk DFlash2 hidden capture (`capture_dflash=true`)
+/// - Speculative parallel verify of `S` tokens (`need_all_logits=true, capture_dflash=true, verify_rollback=true`)
+priv fn Qwen4Model.forward_spec(
+    m: Qwen4Model,
+    tokens: [u32],
+    mut cache: bmlx.cache.SequenceCache,
+    need_all_logits: bool,
+    capture_dflash: bool,
+    verify_rollback: bool,
+    mut captured_out: Option<bmlx.ffi.Tensor>,
+    mut rb_out: Option<VerifyRollback>,
+) -> bmlx.ffi.Tensor needs { bmlx.ffi.MlxC } fails { bmlx.ffi.MlxError } {
+    let s = tokens.len()
+    let ids_i32: Vec<i32> = Vec.with_capacity<i32>(s)
+    for t in tokens {
+        ids_i32.push(t.to_i32())
+        cache.tokens.push(t)
+    }
+
+    let ids_t = bmlx.ffi.from_i32(ids_i32.view_of(), [1, s.to_i32()])?
+    defer ids_t.free()
+    let emb = m.embed_tokens.embed(ids_t, bmlx.ffi.DTYPE_BFLOAT16)?
+    defer emb.free()
+    let h = bmlx.ffi.tile(emb, [1, 1, m.cfg.hc_count])?
+    defer h.free()
+
+    let n_layers = m.layers.len()
+    let use_hc_v3 = s <= 8
+    let pre_normed: Option<bmlx.ffi.Tensor> = .None
+    defer free_opt_t(move pre_normed)
+    let pend_br: Option<bmlx.ffi.Tensor> = .None
+    defer free_opt_t(move pend_br)
+    let pend_inj: Option<bmlx.ffi.Tensor> = .None
+    defer free_opt_t(move pend_inj)
+
+    // DFlash2 target_layer_ids = [19, 23, 27, 31, 35] -> attn_in at layers [20, 24, 28, 32, 36]
+    let cap_h: Vec<bmlx.ffi.Tensor> = Vec.new_linear<bmlx.ffi.Tensor>()
+    defer Vec.drain_with(move cap_h) { move t => t.free() }
+
+    let rb = VerifyRollback.new()
+    errdefer rb.free()
+
+    for i in 0..n_layers {
+        // 1. Optional PLE block (layer 1)
+        if m.layers[i].ple is .Some(ple) {
+            let clear_pn = std.mem.replace(mut pre_normed, .None)
+            free_opt_t(move clear_pn)
+            let p_b = std.mem.replace(mut pend_br, .None)
+            defer free_opt_t(move p_b)
+            let p_i = std.mem.replace(mut pend_inj, .None)
+            defer free_opt_t(move p_i)
+            if p_b is .Some(br_t) && p_i is .Some(in_t) {
+                let h_flushed = bmlx.ffi.qwen4_hc_inject(h, br_t, in_t)?
+                let old_h0 = std.mem.replace(mut h, move h_flushed)
+                old_h0.free()
+            }
+            let gdn_c = cache.take_gdn(i)?
+            let h_ple = try {
+                if verify_rollback {
+                    rb.ple_layer_idx = i.to_i32()
+                    rb.prev_ple0 = gdn_c.ple_prev0
+                    rb.prev_ple1 = gdn_c.ple_prev1
+                    if gdn_c.ple_conv_state is .Some(pc) {
+                        let old_p = std.mem.replace(mut rb.prev_ple_conv, .Some(pc.retain()?))
+                        free_opt_t(move old_p)
+                    }
+                }
+                ple.forward_opt_normed(
+                    h, tokens, mut gdn_c, m.cfg.hc_count, m.cfg.hidden_size, m.cfg.rms_norm_eps,
+                    verify_rollback, mut rb.ple_normed,
+                )?
+            } catch {
+                e => {
+                    cache.put_gdn(i, move gdn_c)
+                    fail e
+                }
+            }
+            cache.put_gdn(i, move gdn_c)
+            let old_h = std.mem.replace(mut h, move h_ple)
+            old_h.free()
+        }
+
+        // 2. Attention Hyper-Connection (2-launch fused v3 for S<=8, or pre_normed for prefill!)
+        let attn_iw_slot: Option<bmlx.ffi.Tensor> = .None
+        defer free_opt_t(move attn_iw_slot)
+        let attn_in = if use_hc_v3 {
+            let pb = std.mem.replace(mut pend_br, .None)
+            defer free_opt_t(move pb)
+            let pi = std.mem.replace(mut pend_inj, .None)
+            defer free_opt_t(move pi)
+            let hc = m.layers[i].attn_hc
+            bmlx.ffi.qwen4_hc_fused_v3_step(
+                mut h, pb, pi, hc.hc_norm_scale,
+                hc.down_inj.weight, hc.down_inj.scales, hc.down_inj.biases,
+                hc.up.weight, hc.up.scales, hc.up.biases,
+                true, mut attn_iw_slot,
+            )?
+        } else {
+            let cur_pn = std.mem.replace(mut pre_normed, .None)
+            let HcOut { mixed: mx_a, inj: ij_a } = match move cur_pn {
+                .Some(pn) => {
+                    defer pn.free()
+                    m.layers[i].attn_hc.forward_from_normed(pn)?
+                },
+                .None => m.layers[i].attn_hc.forward(h)?,
+            }
+            let old_aiw = std.mem.replace(mut attn_iw_slot, move ij_a)
+            free_opt_t(move old_aiw)
+            move mx_a
+        }
+        defer attn_in.free()
+
+        // Capture DFlash2 target features (zero extra compute — literally attn_in!)
+        if capture_dflash && (i == 20 || i == 24 || i == 28 || i == 32 || i == 36) {
+            cap_h.push_linear(attn_in.retain()?)
+        }
+
+        let attn_branch = match m.layers[i].attn {
+            .Gdn(gw) => {
+                let gdn_c = cache.take_gdn(i)?
+                if verify_rollback {
+                    let prev_c: Option<bmlx.ffi.Tensor> = .None
+                    let prev_s: Option<bmlx.ffi.Tensor> = .None
+                    let qw_opt: Option<bmlx.ffi.Tensor> = .None
+                    let q_opt: Option<bmlx.ffi.Tensor> = .None
+                    let k_opt: Option<bmlx.ffi.Tensor> = .None
+                    let v_opt: Option<bmlx.ffi.Tensor> = .None
+                    let g_opt: Option<bmlx.ffi.Tensor> = .None
+                    let b_opt: Option<bmlx.ffi.Tensor> = .None
+                    let out = try {
+                        if gdn_c.conv_state is .Some(cs) {
+                            let old_pc = std.mem.replace(mut prev_c, .Some(cs.retain()?))
+                            free_opt_t(move old_pc)
+                        }
+                        if gdn_c.ssm_state is .Some(ss) {
+                            let old_ps = std.mem.replace(mut prev_s, .Some(ss.retain()?))
+                            free_opt_t(move old_ps)
+                        }
+                        gw.forward_verify_native(
+                            attn_in, mut gdn_c, mut qw_opt,
+                            mut q_opt, mut k_opt, mut v_opt, mut g_opt, mut b_opt,
+                        )?
+                    } catch {
+                        e => {
+                            free_opt_t(move prev_c)
+                            free_opt_t(move prev_s)
+                            free_opt_t(move qw_opt)
+                            free_opt_t(move q_opt)
+                            free_opt_t(move k_opt)
+                            free_opt_t(move v_opt)
+                            free_opt_t(move g_opt)
+                            free_opt_t(move b_opt)
+                            cache.put_gdn(i, move gdn_c)
+                            fail e
+                        }
+                    }
+                    cache.put_gdn(i, move gdn_c)
+                    rb.gdn_slots.push_linear(GdnRollbackSlot {
+                        layer_idx: i,
+                        prev_conv: move prev_c,
+                        prev_ssm: move prev_s,
+                        qkv_win: move qw_opt,
+                        q: move q_opt,
+                        k: move k_opt,
+                        v: move v_opt,
+                        g: move g_opt,
+                        beta: move b_opt,
+                    })
+                    move out
+                } else {
+                    let out = try { gw.forward(attn_in, mut gdn_c)? } catch {
+                        e => {
+                            cache.put_gdn(i, move gdn_c)
+                            fail e
+                        }
+                    }
+                    cache.put_gdn(i, move gdn_c)
+                    move out
+                }
+            },
+            .Qsa(qw) => {
+                let qsa_c = cache.take_qsa(i)?
+                if verify_rollback {
+                    rb.qsa_marks.push(QsaOffsetMark { layer_idx: i, prev_offset: qsa_c.offset })
+                }
+                let out = try { qw.forward(attn_in, mut qsa_c)? } catch {
+                    e => {
+                        cache.put_qsa(i, move qsa_c)
+                        fail e
+                    }
+                }
+                cache.put_qsa(i, move qsa_c)
+                move out
+            },
+        }
+        defer attn_branch.free()
+
+        // 3. MLP Hyper-Connection (fuses attn_branch inject + norm + down + up!) + Sparse MoE
+        let mlp_iw_slot: Option<bmlx.ffi.Tensor> = .None
+        defer free_opt_t(move mlp_iw_slot)
+        let mlp_in = if use_hc_v3 {
+            let aiw_opt = std.mem.replace(mut attn_iw_slot, .None)
+            defer free_opt_t(move aiw_opt)
+            let hc = m.layers[i].mlp_hc
+            let br_opt: Option<bmlx.ffi.Tensor> = .Some(attn_branch.retain()?)
+            defer free_opt_t(move br_opt)
+            bmlx.ffi.qwen4_hc_fused_v3_step(
+                mut h, br_opt, aiw_opt, hc.hc_norm_scale,
+                hc.down_inj.weight, hc.down_inj.scales, hc.down_inj.biases,
+                hc.up.weight, hc.up.scales, hc.up.biases,
+                true, mut mlp_iw_slot,
+            )?
+        } else {
+            let attn_iw = match std.mem.replace(mut attn_iw_slot, .None) {
+                .Some(t) => move t,
+                .None => fail bmlx.ffi.MlxError { op: "attn_hc", message: "missing block_inject" },
+            }
+            defer attn_iw.free()
+            let mlp_normed = bmlx.ffi.qwen4_hc_inject_and_norm_inplace(
+                mut h, attn_branch, attn_iw, m.layers[i].mlp_hc.hc_norm_scale,
+                m.layers[i].attn_hc.lowrank, m.cfg.hc_count, m.cfg.hidden_size,
+            )?
+            defer mlp_normed.free()
+            let HcOut { mixed: mx_m, inj: ij_m } = m.layers[i].mlp_hc.forward_from_normed(mlp_normed)?
+            let old_miw = std.mem.replace(mut mlp_iw_slot, move ij_m)
+            free_opt_t(move old_miw)
+            move mx_m
+        }
+        defer mlp_in.free()
+
+        let mlp_branch = m.layers[i].mlp.forward(mlp_in)?
+
+        if use_hc_v3 {
+            let old_pb = std.mem.replace(mut pend_br, .Some(move mlp_branch))
+            free_opt_t(move old_pb)
+            let miw_t = std.mem.replace(mut mlp_iw_slot, .None)
+            let old_pi = std.mem.replace(mut pend_inj, move miw_t)
+            free_opt_t(move old_pi)
+            // Mid-graph async submission every 10 layers (optimal overlap measured on M3 Ultra!)
+            if (i == 9 || i == 19 || i == 29) && pend_br is .Some(pbt) && pend_inj is .Some(pit) {
+                bmlx.ffi.async_eval_raw([h.raw_id(), pbt.raw_id(), pit.raw_id()])?
+            }
+        } else {
+            defer mlp_branch.free()
+            let mlp_iw = match std.mem.replace(mut mlp_iw_slot, .None) {
+                .Some(t) => move t,
+                .None => fail bmlx.ffi.MlxError { op: "mlp_hc", message: "missing block_inject" },
+            }
+            defer mlp_iw.free()
+            if i + 1 < n_layers && m.layers[i + 1].ple is .None {
+                let next_normed = bmlx.ffi.qwen4_hc_inject_and_norm_inplace(
+                    mut h, mlp_branch, mlp_iw, m.layers[i + 1].attn_hc.hc_norm_scale,
+                    m.layers[i].mlp_hc.lowrank, m.cfg.hc_count, m.cfg.hidden_size,
+                )?
+                let old_pn = std.mem.replace(mut pre_normed, .Some(move next_normed))
+                free_opt_t(move old_pn)
+            } else if i + 1 == n_layers && (s == 1 || need_all_logits) {
+                let final_normed = bmlx.ffi.qwen4_hc_inject_and_norm_inplace(
+                    mut h, mlp_branch, mlp_iw, m.final_mixer.hc_norm_scale,
+                    m.layers[i].mlp_hc.lowrank, m.cfg.hc_count, m.cfg.hidden_size,
+                )?
+                let old_pn = std.mem.replace(mut pre_normed, .Some(move final_normed))
+                free_opt_t(move old_pn)
+            } else {
+                let h_after_mlp = bmlx.ffi.qwen4_hc_inject_fused(h, mlp_branch, mlp_iw, m.layers[i].mlp_hc.lowrank, m.cfg.hc_count, m.cfg.hidden_size)?
+                let old_h2 = std.mem.replace(mut h, move h_after_mlp)
+                old_h2.free()
+            }
+        }
+    }
+
+    if capture_dflash && cap_h.len() == 5 {
+        let cat = bmlx.ffi.concat5(cap_h[0], cap_h[1], cap_h[2], cap_h[3], cap_h[4], -1)?
+        let old_cap = std.mem.replace(mut captured_out, .Some(move cat))
+        free_opt_t(move old_cap)
+    }
+
+    let final_hidden = if use_hc_v3 && (s == 1 || need_all_logits) {
+        let pb = std.mem.replace(mut pend_br, .None)
+        defer free_opt_t(move pb)
+        let pi = std.mem.replace(mut pend_inj, .None)
+        defer free_opt_t(move pi)
+        let no_i: Option<bmlx.ffi.Tensor> = .None
+        defer free_opt_t(move no_i)
+        let fm = m.final_mixer
+        bmlx.ffi.qwen4_hc_fused_v3_step(
+            mut h, pb, pi, fm.hc_norm_scale,
+            fm.down_inj.weight, fm.down_inj.scales, fm.down_inj.biases,
+            fm.up.weight, fm.up.scales, fm.up.biases,
+            false, mut no_i,
+        )?
+    } else {
+        let pb = std.mem.replace(mut pend_br, .None)
+        defer free_opt_t(move pb)
+        let pi = std.mem.replace(mut pend_inj, .None)
+        defer free_opt_t(move pi)
+        if pb is .Some(br_t) && pi is .Some(in_t) {
+            let h_fl = bmlx.ffi.qwen4_hc_inject(h, br_t, in_t)?
+            let old_hf = std.mem.replace(mut h, move h_fl)
+            old_hf.free()
+        }
+        let fin_pn = std.mem.replace(mut pre_normed, .None)
+        let HcOut { mixed: fh, inj: no_inj } = match move fin_pn {
+            .Some(fn_t) => {
+                defer fn_t.free()
+                m.final_mixer.forward_from_normed(fn_t)?
+            },
+            .None => if s > 1 && !need_all_logits {
+                let sl = bmlx.ffi.slice(h, [0, s.to_i32() - 1, 0], [1, s.to_i32(), m.cfg.hc_count * m.cfg.hidden_size], [1, 1, 1])?
+                defer sl.free()
+                m.final_mixer.forward(sl)?
+            } else {
+                m.final_mixer.forward(h)?
+            },
+        }
+        if move no_inj is .Some(t) { t.free() }
+        move fh
+    }
+    defer final_hidden.free()
+
+    let logits = m.lm_head.forward(final_hidden)?
+    if verify_rollback {
+        let old_rb = std.mem.replace(mut rb_out, .Some(move rb))
+        free_opt_rb(move old_rb)
+    } else {
+        rb.free()
+    }
+    move logits
+}
+
+/// Runs one forward step (`tokens` of length `S >= 1`) updating `cache` in place and returning
+/// the final logits `[1, 1, vocab_size]` for the last token!
+pub fn Qwen4Model.forward_last_logits(
+    m: Qwen4Model,
+    tokens: [u32],
+    mut cache: bmlx.cache.SequenceCache,
+) -> bmlx.ffi.Tensor needs { bmlx.ffi.MlxC } fails { bmlx.ffi.MlxError } {
+    let no_cap: Option<bmlx.ffi.Tensor> = .None
+    defer free_opt_t(move no_cap)
+    let no_rb: Option<VerifyRollback> = .None
+    defer free_opt_rb(move no_rb)
+    m.forward_spec(tokens, mut cache, false, false, false, mut no_cap, mut no_rb)?
+}
+
+priv fn free_opt_t(move o: Option<bmlx.ffi.Tensor>) -> () needs { bmlx.ffi.MlxC } {
+    if move o is .Some(t) { t.free() }
+}
+
+/// Evaluates all cache state tensors (used between chunked prefill chunks to cap peak memory).
+pub fn eval_sequence_cache(cache: bmlx.cache.SequenceCache) -> () needs { bmlx.ffi.MlxC } fails { bmlx.ffi.MlxError } {
+    cache.eval_all()?
+}
+
+/// 0.002 ms Prompt Lookup Decoding (PLD): finds exact n-gram suffix match ending at `anchor`
+/// inside prompt/history (`tokens[0..prompt_len]` or full `tokens`) to propose continuation tokens
+/// with ZERO GPU draft cost (verified 100% losslessly by the target model!).
+priv fn pld_try_draft(
+    tokens: [u32],
+    prompt_len: u64,
+    anchor: u32,
+    max_draft: i32,
+    mut out_draft: Vec<i32>,
+) -> i32 {
+    let n_toks = tokens.len()
+    if n_toks < 3 || max_draft <= 0 {
+        return 0
+    }
+    // 1. Try 4-gram and 3-gram matches anywhere in history (up to n_toks - 1)
+    let ng_lens: [u64; 2] = [4, 3]
+    for ng in ng_lens {
+        if n_toks < ng { continue }
+        let suffix_k = ng - 1 // tokens before anchor
+        let limit = if n_toks > ng + 2 { n_toks - ng - 1 } else { 0 }
+        if limit == 0 { continue }
+        let i: i64 = limit.to_i64() - 1
+        while i >= 0 {
+            let ui = i.to_u64()
+            if tokens[ui + suffix_k] == anchor {
+                let matched = true
+                for j in 0..suffix_k {
+                    if tokens[ui + j] != tokens[n_toks - suffix_k + j] {
+                        matched = false
+                        break
+                    }
+                }
+                if matched {
+                    let start = ui + ng
+                    let avail = n_toks - start
+                    let take = if avail > max_draft.to_u64() { max_draft.to_u64() } else { avail }
+                    if take >= 2 {
+                        for k in 0..take {
+                            out_draft[k] = tokens[start + k].to_i32()
+                        }
+                        return take.to_i32()
+                    }
+                }
+            }
+            i -= 1
+        }
+    }
+    // 2. For long prompts (>= 256 tokens, e.g. needle/RAG extraction), also allow exact 2-gram match
+    //    strictly inside the prompt body [0 .. prompt_len - 24] so verbatim needles draft in 0.002 ms!
+    if prompt_len >= 256 && n_toks >= 2 {
+        let prev = tokens[n_toks - 1]
+        let search_end = if prompt_len > 24 { prompt_len - 24 } else { 0 }
+        let i: i64 = search_end.to_i64() - 2
+        while i >= 0 {
+            let ui = i.to_u64()
+            if tokens[ui] == prev && tokens[ui + 1] == anchor {
+                let start = ui + 2
+                let avail = prompt_len - start
+                let take = if avail > max_draft.to_u64() { max_draft.to_u64() } else { avail }
+                if take >= 2 {
+                    for k in 0..take {
+                        out_draft[k] = tokens[start + k].to_i32()
+                    }
+                    return take.to_i32()
+                }
+            }
+            i -= 1
+        }
+        // 3. Unique rare-token 1-gram match in long prompts (>= 256 tokens):
+        //    if `anchor` appears EXACTLY ONCE in prompt[0..prompt_len-24], propose its verbatim continuation!
+        let hits: u64 = 0
+        let hit_pos: u64 = 0
+        for ui in 0..search_end {
+            if tokens[ui] == anchor {
+                hits += 1
+                hit_pos = ui
+                if hits > 1 { break }
+            }
+        }
+        if hits == 1 {
+            let start = hit_pos + 1
+            let avail = prompt_len - start
+            let take = if avail > max_draft.to_u64() { max_draft.to_u64() } else { avail }
+            if take >= 2 {
+                for k in 0..take {
+                    out_draft[k] = tokens[start + k].to_i32()
+                }
+                return take.to_i32()
+            }
+        }
+    }
+    0
+}
+
+/// Chunked prefill + pipelined async_eval decode returning generated token IDs and timing metrics.
+pub fn Qwen4Model.generate(
+    m: Qwen4Model,
+    prompt: [u32],
+    params: bmlx.core.SamplingParams,
+    mut prefix_cache: bmlx.cache.PrefixCache,
+    chunk_size: u64,
+    eos_stop: [u32],
+    on_token: |u32| -> bool,
+) -> bmlx.core.PerfMetrics needs { bmlx.ffi.MlxC, bmlx.core.Telemetry } fails { bmlx.ffi.MlxError } {
+    let t_start = std.perf.now_ns()
+    let prompt_len = prompt.len()
+    let cache = match prefix_cache.lookup_longest(prompt)? {
+        .Some(restored) => move restored,
+        .None => bmlx.cache.SequenceCache.new(m.cfg),
+    }
+    defer cache.free()
+
+    let cached_tokens = cache.tokens.len()
+    bmlx.core.Telemetry.record_cache_hit(cached_tokens.to_u32(), prompt_len.to_u32())
+
+    // Find first message boundary (<|im_end|> + \n, e.g. system prompt end) strictly inside
+    // uncached suffix so we snapshot reusable system/conversation prefixes into L1 PrefixCache!
+    let msg_boundary: u64 = 0
+    if prompt_len > 64 {
+        let im_end: u32 = 248046
+        for i in cached_tokens..(prompt_len - 2) {
+            if prompt[i] == im_end {
+                // Include trailing newline if present (stop before next <|im_start|>)
+                let b_end = i + 1
+                if b_end < prompt_len - 1 && prompt[b_end] != 248045u32 {
+                    b_end += 1
+                }
+                if b_end > cached_tokens && b_end < prompt_len {
+                    msg_boundary = b_end
+                    break
+                }
+            }
+        }
+    }
+
+    // Chunked prefill of uncached prompt suffix
+    let pos = cached_tokens
+    let last_logits: Option<bmlx.ffi.Tensor> = .None
+    defer free_opt_t(move last_logits)
+    let use_dflash = (m.drafter is .Some(_)) && params.temperature <= 0.0 && params.max_tokens > 1
+    let dflash_ctx: Option<bmlx.ffi.Tensor> = .None
+    defer free_opt_t(move dflash_ctx)
+    let draft_cache = DFlash2Cache.new(5, pos.to_i32())
+    defer draft_cache.free()
+
+    while pos < prompt_len {
+        let target_end = if msg_boundary > pos { msg_boundary } else { prompt_len }
+        let end = if pos + chunk_size < target_end { pos + chunk_size } else { target_end }
+        let is_last_chunk = end == prompt_len
+        // Only capture DFlash2 context for chunks that fall within the last 2048 prompt tokens!
+        let in_dflash_window = use_dflash && (prompt_len - end < 2048 || is_last_chunk)
+        if in_dflash_window {
+            let no_rb: Option<VerifyRollback> = .None
+            defer free_opt_rb(move no_rb)
+            let chunk_cap: Option<bmlx.ffi.Tensor> = .None
+            defer free_opt_t(move chunk_cap)
+            let logits = m.forward_spec(prompt[pos..end], mut cache, false, true, false, mut chunk_cap, mut no_rb)?
+            if !is_last_chunk {
+                logits.free()
+                eval_sequence_cache(cache)?
+                if m.drafter is .Some(drafter) {
+                    let cc = std.mem.replace(mut chunk_cap, .None)
+                    if move cc is .Some(ct) {
+                        defer ct.free()
+                        drafter.prefill_context(ct, mut draft_cache)?
+                    }
+                }
+                if end == msg_boundary {
+                    let snap = cache.clone_snapshot()?
+                    let toks_copy = cache.tokens.clone()
+                    prefix_cache.insert(move toks_copy, move snap)
+                }
+            } else {
+                let old = std.mem.replace(mut last_logits, .Some(move logits))
+                free_opt_t(move old)
+                let cc = std.mem.replace(mut chunk_cap, .None)
+                if move cc is .Some(ct) {
+                    if ct.dim(1) > 16 && m.drafter is .Some(drafter) {
+                        defer ct.free()
+                        drafter.prefill_context(ct, mut draft_cache)?
+                    } else {
+                        let old_dc = std.mem.replace(mut dflash_ctx, .Some(move ct))
+                        free_opt_t(move old_dc)
+                    }
+                }
+            }
+        } else {
+            let logits = m.forward_last_logits(prompt[pos..end], mut cache)?
+            if !is_last_chunk {
+                logits.free()
+                eval_sequence_cache(cache)?
+                // Advance draft_cache offset for skipped chunks outside sliding window
+                for li in 0..draft_cache.layers.len() {
+                    draft_cache.layers[li].offset = end.to_i32()
+                }
+                if end == msg_boundary {
+                    let snap = cache.clone_snapshot()?
+                    let toks_copy = cache.tokens.clone()
+                    prefix_cache.insert(move toks_copy, move snap)
+                }
+            } else {
+                let old = std.mem.replace(mut last_logits, .Some(move logits))
+                free_opt_t(move old)
+            }
+        }
+        pos = end
+    }
+
+    // Save prompt prefix snapshot into L1 Radix Prefix-Cache before decode mutates it
+    if cached_tokens < prompt_len {
+        let snap = cache.clone_snapshot()?
+        let toks_copy = cache.tokens.clone()
+        prefix_cache.insert(move toks_copy, move snap)
+    }
+
+    // Sample first token (completes prefill + TTFT)
+    let drop_lg = std.mem.replace(mut last_logits, .None)
+    let first_tok_i32 = {
+        let first_tok_t = match move drop_lg {
+            .Some(lg) => {
+                defer lg.free()
+                bmlx.ffi.sample_token(lg, params.temperature, params.top_p, params.min_p, params.seed)?
+            },
+            .None => fail bmlx.ffi.MlxError { op: "generate", message: "empty prompt" },
+        }
+        defer first_tok_t.free()
+        bmlx.ffi.item_i32(first_tok_t)?
+    }
+    let t_first = std.perf.now_ns()
+    let prefill_ns = t_first - t_start
+    bmlx.core.Telemetry.record_prefill(prompt_len.to_u32(), cached_tokens.to_u32(), prefill_ns)
+
+    let generated: u32 = 0
+    let cur_tok = first_tok_i32.to_u32()
+    let max_toks = params.max_tokens
+
+    let stopped = false
+    for s_id in eos_stop {
+        if cur_tok == s_id { stopped = true }
+    }
+    if !stopped && max_toks > 0 {
+        generated += 1
+        let keep_going = on_token(cur_tok)
+        if !keep_going { stopped = true }
+    }
+
+    let t_decode_start = std.perf.now_ns()
+    let spec_steps: u64 = 0
+    let spec_accepted_sum: u64 = 0
+    let spec_draft_ns: u64 = 0
+    let spec_verify_ns: u64 = 0
+    let spec_rb_ns: u64 = 0
+
+    // Fast path: 100% lossless DFlash2 + 0.002 ms Prompt Lookup Decoding (PLD) speculative decoding!
+    if use_dflash && !stopped && generated < max_toks {
+        if m.drafter is .Some(drafter) {
+            let anchor = cur_tok
+            let cur_block: i32 = 8
+            let pld_cooldown: i32 = 0
+
+            while !stopped && generated < max_toks {
+                let remaining = max_toks - generated
+                if remaining <= 1 {
+                    let step_in: [u32; 1] = [anchor]
+                    let lg = m.forward_last_logits(step_in, mut cache)?
+                    defer lg.free()
+                    let nt = bmlx.ffi.sample_token(lg, 0.0, 1.0, 0.0, 0)?
+                    defer nt.free()
+                    let tid = bmlx.ffi.item_i32(nt)?.to_u32()
+                    let is_eos = false
+                    for s_id in eos_stop { if tid == s_id { is_eos = true } }
+                    if !is_eos {
+                        generated += 1
+                        let _ = on_token(tid)
+                    }
+                    break
+                }
+
+                // Cap block_size to remaining tokens so we never waste verify compute past max_tokens!
+                let blk = if remaining.to_i32() < cur_block { remaining.to_i32() } else { cur_block }
+                let blk = if blk < 2 { 2 } else { blk }
+                let n_draft = blk - 1
+
+                // 1. Try 0.002 ms CPU Prompt Lookup Decoding (PLD) first; fallback to Q4-SG8 DFlash2 GPU draft!
+                let t_d0 = std.perf.now_ns()
+                let draft_ids: Vec<i32> = Vec.with_capacity<i32>(n_draft.to_u64())
+                for _ in 0..n_draft.to_u64() { draft_ids.push(0) }
+                let used_pld = false
+                let pld_n: i32 = if pld_cooldown == 0 {
+                    pld_try_draft(cache.tokens.view_of(), prompt_len, anchor, n_draft, mut draft_ids)
+                } else {
+                    pld_cooldown -= 1
+                    0
+                }
+                if pld_n >= 2 {
+                    used_pld = true
+                    n_draft = pld_n
+                    blk = n_draft + 1
+                } else {
+                    let cur_ctx = std.mem.replace(mut dflash_ctx, .None)
+                    defer free_opt_t(move cur_ctx)
+                    let dids_t = drafter.draft_block_opt(anchor, blk, cur_ctx, mut draft_cache, m.embed_tokens, m.lm_head)?
+                    defer dids_t.free()
+                    bmlx.ffi.copy_i32(dids_t, mut draft_ids.slice_mut(0, n_draft.to_u64()))?
+                }
+                let t_d1 = std.perf.now_ns()
+                spec_draft_ns += t_d1 - t_d0
+
+                // 2. Parallel target verification of [anchor, d1..d_{n_draft}] (`blk` tokens in 1 forward pass!)
+                let verify_toks: Vec<u32> = Vec.with_capacity<u32>(blk.to_u64())
+                verify_toks.push(anchor)
+                for k in 0..n_draft.to_u64() {
+                    verify_toks.push(draft_ids[k].to_u32())
+                }
+                let prev_tok_len = cache.tokens.len()
+                let verify_hidden: Option<bmlx.ffi.Tensor> = .None
+                defer free_opt_t(move verify_hidden)
+                let rb_opt: Option<VerifyRollback> = .None
+                defer free_opt_rb(move rb_opt)
+
+                let t_preds: Vec<i32> = Vec.with_capacity<i32>(blk.to_u64())
+                for _ in 0..blk.to_u64() { t_preds.push(0) }
+                {
+                    let all_lg = m.forward_spec(verify_toks.view_of(), mut cache, true, true, true, mut verify_hidden, mut rb_opt)?
+                    defer all_lg.free()
+                    let argm = bmlx.ffi.argmax_axis(all_lg, -1, false)?
+                    defer argm.free()
+                    bmlx.ffi.copy_i32(argm, mut t_preds.slice_mut(0, blk.to_u64()))?
+                }
+                let t_v1 = std.perf.now_ns()
+                spec_verify_ns += t_v1 - t_d1
+
+                // 3. Exact lossless greedy verification!
+                let accepted: i32 = 0
+                while accepted < n_draft && t_preds[accepted.to_u64()] == draft_ids[accepted.to_u64()] {
+                    accepted += 1
+                }
+                if used_pld && accepted == 0 {
+                    pld_cooldown = 2
+                }
+                let bonus = t_preds[accepted.to_u64()].to_u32()
+                let n_commit: i32 = accepted + 1
+                spec_steps += 1
+                spec_accepted_sum += n_commit.to_u64()
+
+                // Emit accepted draft tokens + bonus token
+                for k in 0..accepted.to_u64() {
+                    let tok_k = draft_ids[k].to_u32()
+                    for s_id in eos_stop { if tok_k == s_id { stopped = true } }
+                    if stopped { break }
+                    generated += 1
+                    let keep = on_token(tok_k)
+                    if !keep || generated >= max_toks {
+                        stopped = true
+                        break
+                    }
+                }
+                if !stopped && generated < max_toks {
+                    for s_id in eos_stop { if bonus == s_id { stopped = true } }
+                    if !stopped {
+                        generated += 1
+                        let keep = on_token(bonus)
+                        if !keep || generated >= max_toks {
+                            stopped = true
+                        }
+                    }
+                }
+
+                // 4. O(1) rollback of target cache if n_commit < blk + async overlap + advance DFlash2 context!
+                let t_r0 = std.perf.now_ns()
+                let rb_taken = std.mem.replace(mut rb_opt, .None)
+                if !stopped && generated < max_toks {
+                    if n_commit < blk {
+                        if move rb_taken is .Some(rb) {
+                            rollback_sequence_cache(mut cache, move rb, verify_toks.view_of(), n_commit)?
+                            cache.async_eval_gdn()?
+                        }
+                        while cache.tokens.len() > prev_tok_len + n_commit.to_u64() {
+                            let _ = try cache.tokens.pop()
+                        }
+                    } else {
+                        free_opt_rb(move rb_taken)
+                    }
+                    let vh_taken = std.mem.replace(mut verify_hidden, .None)
+                    if move vh_taken is .Some(vh) {
+                        defer vh.free()
+                        let next_ctx = if n_commit < blk {
+                            bmlx.ffi.slice(vh, [0, 0, 0], [1, n_commit, vh.dim(2)], [1, 1, 1])?
+                        } else {
+                            vh.retain()?
+                        }
+                        let prev_ctx = std.mem.replace(mut dflash_ctx, .None)
+                        match move prev_ctx {
+                            .Some(pc) => {
+                                defer pc.free()
+                                defer next_ctx.free()
+                                let joined = bmlx.ffi.concat2(pc, next_ctx, 1)?
+                                let old_c = std.mem.replace(mut dflash_ctx, .Some(move joined))
+                                free_opt_t(move old_c)
+                            },
+                            .None => {
+                                let old_c = std.mem.replace(mut dflash_ctx, .Some(move next_ctx))
+                                free_opt_t(move old_c)
+                            },
+                        }
+                    }
+                    anchor = bonus
+                } else {
+                    free_opt_rb(move rb_taken)
+                }
+                spec_rb_ns += std.perf.now_ns() - t_r0
+            }
+        }
+    } else {
+        // Standard pipelined autoregressive decode loop
+        let pending_tok_t: Option<bmlx.ffi.Tensor> = .None
+        defer free_opt_t(move pending_tok_t)
+
+        if !stopped && generated < max_toks {
+            let step_in: [u32; 1] = [cur_tok]
+            let lg = m.forward_last_logits(step_in, mut cache)?
+            defer lg.free()
+            let next_t = bmlx.ffi.sample_token(lg, params.temperature, params.top_p, params.min_p, params.seed + generated.to_u64())?
+            errdefer next_t.free()
+            bmlx.ffi.async_eval_one(next_t)?
+            let old_p = std.mem.replace(mut pending_tok_t, .Some(move next_t))
+            free_opt_t(move old_p)
+        }
+
+        while !stopped && generated < max_toks {
+            let cur_pending = std.mem.replace(mut pending_tok_t, .None)
+            let tok_i32 = match move cur_pending {
+                .Some(pt) => {
+                    defer pt.free()
+                    bmlx.ffi.item_i32(pt)?
+                },
+                .None => break,
+            }
+            let tok_u32 = tok_i32.to_u32()
+            for s_id in eos_stop {
+                if tok_u32 == s_id { stopped = true }
+            }
+            if stopped { break }
+
+            generated += 1
+            let keep_going = on_token(tok_u32)
+            if !keep_going || generated >= max_toks {
+                break
+            }
+
+            let step_in: [u32; 1] = [tok_u32]
+            let lg = m.forward_last_logits(step_in, mut cache)?
+            defer lg.free()
+            let next_t = bmlx.ffi.sample_token(lg, params.temperature, params.top_p, params.min_p, params.seed + generated.to_u64())?
+            errdefer next_t.free()
+            bmlx.ffi.async_eval_one(next_t)?
+            let old_p = std.mem.replace(mut pending_tok_t, .Some(move next_t))
+            free_opt_t(move old_p)
+        }
+    }
+
+    let t_end = std.perf.now_ns()
+    let decode_ns = t_end - t_decode_start
+    bmlx.core.Telemetry.record_decode(generated, decode_ns)
+
+    bmlx.core.PerfMetrics {
+        prompt_tokens: prompt_len.to_u32(),
+        cached_tokens: cached_tokens.to_u32(),
+        generated_tokens: generated,
+        prefill_ns,
+        decode_ns,
+        ttft_ns: prefill_ns,
+        active_bytes: bmlx.ffi.active_memory(),
+        peak_bytes: bmlx.ffi.peak_memory(),
+        spec_steps: spec_steps.to_u32(),
+        spec_accepted: spec_accepted_sum.to_u32(),
+        spec_draft_ns,
+        spec_verify_ns,
+        spec_rb_ns,
+    }
+}
+
+/// Micro-profiler breaking down decode latency: CPU graph build vs GPU wait vs per-subsystem ms/tok.
+pub fn Qwen4Model.profile_decode(
+    m: Qwen4Model,
+    prompt: [u32],
+) -> () needs { bmlx.ffi.MlxC, std.sys.Stdio } fails { bmlx.ffi.MlxError, std.sys.IoError } {
+    let cache = bmlx.cache.SequenceCache.new(m.cfg)
+    defer cache.free()
+
+    // Warmup prefill + 6 decode tokens
+    let cur: u32 = {
+        let lg0 = m.forward_last_logits(prompt, mut cache)?
+        defer lg0.free()
+        let t0 = bmlx.ffi.sample_token(lg0, 0.0, 1.0, 0.0, 0)?
+        defer t0.free()
+        bmlx.ffi.item_i32(t0)?.to_u32()
+    }
+    for _ in 0..6u64 {
+        let step_in: [u32; 1] = [cur]
+        let lg = m.forward_last_logits(step_in, mut cache)?
+        defer lg.free()
+        let nt = bmlx.ffi.sample_token(lg, 0.0, 1.0, 0.0, 0)?
+        defer nt.free()
+        cur = bmlx.ffi.item_i32(nt)?.to_u32()
+    }
+    bmlx.ffi.synchronize()
+
+    // 1. Measure 32 tokens with sync each step (separating graph build vs async_eval vs GPU wait)
+    let graph_ns: u64 = 0
+    let aeval_ns: u64 = 0
+    let gpu_ns: u64 = 0
+    let n_steps: u64 = 32
+    let t_s1 = std.perf.now_ns()
+    for _ in 0..n_steps {
+        let step_in: [u32; 1] = [cur]
+        let a = std.perf.now_ns()
+        let lg = m.forward_last_logits(step_in, mut cache)?
+        defer lg.free()
+        let nt = bmlx.ffi.sample_token(lg, 0.0, 1.0, 0.0, 0)?
+        defer nt.free()
+        let a1 = std.perf.now_ns()
+        bmlx.ffi.async_eval_one(nt)?
+        let b = std.perf.now_ns()
+        cur = bmlx.ffi.item_i32(nt)?.to_u32()
+        let c = std.perf.now_ns()
+        graph_ns += a1 - a
+        aeval_ns += b - a1
+        gpu_ns += c - b
+    }
+    let t_e1 = std.perf.now_ns()
+    let sync_ms = (t_e1 - t_s1).to_f64() / (n_steps.to_f64() * 1_000_000.0)
+    let g_ms = graph_ns.to_f64() / (n_steps.to_f64() * 1_000_000.0)
+    let ae_ms = aeval_ns.to_f64() / (n_steps.to_f64() * 1_000_000.0)
+    let gpu_ms = gpu_ns.to_f64() / (n_steps.to_f64() * 1_000_000.0)
+    std.sys.Stdio.write_out("SYNC_32: total=${sync_ms} ms/tok (${1000.0 / sync_ms} t/s) | graph=${g_ms} ms | aeval=${ae_ms} ms | gpu_wait=${gpu_ms} ms\n")?
+
+    // 2. Measure 32 tokens fully pipelined (async_eval queued back-to-back, 1 sync at end -> pure GPU ceiling!)
+    let t_s2 = std.perf.now_ns()
+    let last_t: Option<bmlx.ffi.Tensor> = .None
+    defer free_opt_t(move last_t)
+    for _ in 0..n_steps {
+        let step_in: [u32; 1] = [cur]
+        let lg = m.forward_last_logits(step_in, mut cache)?
+        defer lg.free()
+        let nt = bmlx.ffi.sample_token(lg, 0.0, 1.0, 0.0, 0)?
+        errdefer nt.free()
+        bmlx.ffi.async_eval_one(nt)?
+        let old = std.mem.replace(mut last_t, .Some(move nt))
+        free_opt_t(move old)
+    }
+    bmlx.ffi.synchronize()
+    let t_e2 = std.perf.now_ns()
+    let pipe_ms = (t_e2 - t_s2).to_f64() / (n_steps.to_f64() * 1_000_000.0)
+    std.sys.Stdio.write_out("PIPE_32: total=${pipe_ms} ms/tok (${1000.0 / pipe_ms} t/s) [pure GPU ceiling w/ overlap]\n")?
+
+    // 3. True zero-sync pipelined per-subsystem X-ray for BOTH S=1 and S=8 + DFlash2 breakdown!
+    let x_hc_1 = bmlx.ffi.zeros([1, 1, 8192], bmlx.ffi.DTYPE_BFLOAT16)?
+    defer x_hc_1.free()
+    let x_d_1 = bmlx.ffi.zeros([1, 1, 2048], bmlx.ffi.DTYPE_BFLOAT16)?
+    defer x_d_1.free()
+    let x_hc_8 = bmlx.ffi.zeros([1, 8, 8192], bmlx.ffi.DTYPE_BFLOAT16)?
+    defer x_hc_8.free()
+    let x_d_8 = bmlx.ffi.zeros([1, 8, 2048], bmlx.ffi.DTYPE_BFLOAT16)?
+    defer x_d_8.free()
+    bmlx.ffi.eval_raw([x_hc_1.raw_id(), x_d_1.raw_id(), x_hc_8.raw_id(), x_d_8.raw_id()])?
+
+    for pass_idx in 0..2u64 {
+        let is_s8 = pass_idx == 1
+        let tag = if is_s8 { "S=8" } else { "S=1" }
+        let xh = if is_s8 { x_hc_8.retain()? } else { x_hc_1.retain()? }
+        defer xh.free()
+        let xd = if is_s8 { x_d_8.retain()? } else { x_d_1.retain()? }
+        defer xd.free()
+        let iters: u64 = 16
+        let idiv = iters.to_f64() * 1_000_000.0
+
+        // 3a. 80x HC (v3 2-launch fused!) — warmup 2 iters first!
+        for _ in 0..2u64 {
+            let h_w = xh.retain()?
+            defer h_w.free()
+            let pb: Option<bmlx.ffi.Tensor> = .None
+            defer free_opt_t(move pb)
+            let pi: Option<bmlx.ffi.Tensor> = .None
+            defer free_opt_t(move pi)
+            let hc1 = m.layers[0].attn_hc
+            let iw1: Option<bmlx.ffi.Tensor> = .None
+            defer free_opt_t(move iw1)
+            let m1 = bmlx.ffi.qwen4_hc_fused_v3_step(mut h_w, pb, pi, hc1.hc_norm_scale, hc1.down_inj.weight, hc1.down_inj.scales, hc1.down_inj.biases, hc1.up.weight, hc1.up.scales, hc1.up.biases, true, mut iw1)?
+            let pb2: Option<bmlx.ffi.Tensor> = .Some(move m1)
+            defer free_opt_t(move pb2)
+            let hc2 = m.layers[0].mlp_hc
+            let iw2: Option<bmlx.ffi.Tensor> = .None
+            defer free_opt_t(move iw2)
+            let m2 = bmlx.ffi.qwen4_hc_fused_v3_step(mut h_w, pb2, iw1, hc2.hc_norm_scale, hc2.down_inj.weight, hc2.down_inj.scales, hc2.down_inj.biases, hc2.up.weight, hc2.up.scales, hc2.up.biases, true, mut iw2)?
+            m2.free()
+            bmlx.ffi.eval_one(h_w)?
+        }
+        bmlx.ffi.synchronize()
+        let t0 = std.perf.now_ns()
+        for _ in 0..iters {
+            let h_cur = xh.retain()?
+            defer h_cur.free()
+            let pb: Option<bmlx.ffi.Tensor> = .None
+            defer free_opt_t(move pb)
+            let pi: Option<bmlx.ffi.Tensor> = .None
+            defer free_opt_t(move pi)
+            for i in 0..m.layers.len() {
+                let hc1 = m.layers[i].attn_hc
+                let iw1: Option<bmlx.ffi.Tensor> = .None
+                defer free_opt_t(move iw1)
+                let m1 = bmlx.ffi.qwen4_hc_fused_v3_step(
+                    mut h_cur, pb, pi, hc1.hc_norm_scale,
+                    hc1.down_inj.weight, hc1.down_inj.scales, hc1.down_inj.biases,
+                    hc1.up.weight, hc1.up.scales, hc1.up.biases,
+                    true, mut iw1,
+                )?
+                let old_pb1 = std.mem.replace(mut pb, .Some(move m1))
+                free_opt_t(move old_pb1)
+                let iw1_t = std.mem.replace(mut iw1, .None)
+                let old_pi1 = std.mem.replace(mut pi, move iw1_t)
+                free_opt_t(move old_pi1)
+
+                let hc2 = m.layers[i].mlp_hc
+                let iw2: Option<bmlx.ffi.Tensor> = .None
+                defer free_opt_t(move iw2)
+                let m2 = bmlx.ffi.qwen4_hc_fused_v3_step(
+                    mut h_cur, pb, pi, hc2.hc_norm_scale,
+                    hc2.down_inj.weight, hc2.down_inj.scales, hc2.down_inj.biases,
+                    hc2.up.weight, hc2.up.scales, hc2.up.biases,
+                    true, mut iw2,
+                )?
+                let old_pb2 = std.mem.replace(mut pb, .Some(move m2))
+                free_opt_t(move old_pb2)
+                let iw2_t = std.mem.replace(mut iw2, .None)
+                let old_pi2 = std.mem.replace(mut pi, move iw2_t)
+                free_opt_t(move old_pi2)
+            }
+            bmlx.ffi.async_eval_one(h_cur)?
+        }
+        bmlx.ffi.synchronize()
+        let hc_ms = (std.perf.now_ns() - t0).to_f64() / idiv
+
+        // 3b. 30x GDN (in_proj_fused + gdn_fused_run + out_proj) — warmup 1 layer first!
+        {
+            let gdn_c0 = cache.take_gdn(0)?
+            let w0 = try {
+                match m.layers[0].attn {
+                    .Gdn(gw) => gw.forward(xd, mut gdn_c0)?,
+                    .Qsa(_) => xd.retain()?,
+                }
+            } catch { e => { cache.put_gdn(0, move gdn_c0); fail e } }
+            cache.put_gdn(0, move gdn_c0)
+            defer w0.free()
+            bmlx.ffi.eval_one(w0)?
+        }
+        bmlx.ffi.synchronize()
+        let t1 = std.perf.now_ns()
+        for _ in 0..iters {
+            let acc_t = xd.retain()?
+            defer acc_t.free()
+            for i in 0..m.layers.len() {
+                if m.layers[i].attn is .Gdn(gw) {
+                    let gdn_c = cache.take_gdn(i)?
+                    let out = try { gw.forward(acc_t, mut gdn_c)? } catch { e => { cache.put_gdn(i, move gdn_c); fail e } }
+                    cache.put_gdn(i, move gdn_c)
+                    let old_a = std.mem.replace(mut acc_t, move out)
+                    old_a.free()
+                }
+            }
+            bmlx.ffi.async_eval_one(acc_t)?
+        }
+        bmlx.ffi.synchronize()
+        let gdn_ms = (std.perf.now_ns() - t1).to_f64() / idiv
+
+        // 3c. 10x QSA (at short ctx)
+        let t2 = std.perf.now_ns()
+        for _ in 0..iters {
+            let acc_t = xd.retain()?
+            defer acc_t.free()
+            for i in 0..m.layers.len() {
+                if m.layers[i].attn is .Qsa(qw) {
+                    let qsa_c = cache.take_qsa(i)?
+                    let prev_off = qsa_c.offset
+                    let out = try { qw.forward(acc_t, mut qsa_c)? } catch { e => { cache.put_qsa(i, move qsa_c); fail e } }
+                    qsa_c.offset = prev_off
+                    cache.put_qsa(i, move qsa_c)
+                    let old_a = std.mem.replace(mut acc_t, move out)
+                    old_a.free()
+                }
+            }
+            bmlx.ffi.async_eval_one(acc_t)?
+        }
+        bmlx.ffi.synchronize()
+        let qsa_ms = (std.perf.now_ns() - t2).to_f64() / idiv
+
+        // 3d. 40x MoE (full) — warmup 1 layer first!
+        {
+            let wm0 = m.layers[0].mlp.forward(xd)?
+            defer wm0.free()
+            bmlx.ffi.eval_one(wm0)?
+        }
+        bmlx.ffi.synchronize()
+        let t3 = std.perf.now_ns()
+        for _ in 0..iters {
+            let acc_t = xd.retain()?
+            defer acc_t.free()
+            for i in 0..m.layers.len() {
+                let out = m.layers[i].mlp.forward(acc_t)?
+                let old_a = std.mem.replace(mut acc_t, move out)
+                old_a.free()
+            }
+            bmlx.ffi.async_eval_one(acc_t)?
+        }
+        bmlx.ffi.synchronize()
+        let moe_ms = (std.perf.now_ns() - t3).to_f64() / idiv
+
+        // 3e. 40x MoE shared + router ONLY (to isolate routed gather_qmm vs shared+router!)
+        let t3s = std.perf.now_ns()
+        for _ in 0..iters {
+            let acc_t = xd.retain()?
+            defer acc_t.free()
+            for i in 0..m.layers.len() {
+                let mlp = m.layers[i].mlp
+                let lg = bmlx.ffi.matmul(acc_t, mlp.router_weight_t)?
+                defer lg.free()
+                let sh_gu = mlp.sh_gate_up.forward(acc_t)?
+                defer sh_gu.free()
+                let sh_act = bmlx.ffi.qwen4_swiglu_fused(sh_gu)?
+                defer sh_act.free()
+                let sh_y = mlp.sh_down.forward(sh_act)?
+                let sh_g = try { mlp.sh_expert_gate.forward(acc_t)? } catch { e => { sh_y.free(); fail e } }
+                defer sh_g.free()
+                let old_a = std.mem.replace(mut acc_t, move sh_y)
+                old_a.free()
+            }
+            bmlx.ffi.async_eval_one(acc_t)?
+        }
+        bmlx.ffi.synchronize()
+        let moe_sh_ms = (std.perf.now_ns() - t3s).to_f64() / idiv
+
+        // 3f. LM head — warmup 1 iter first!
+        {
+            let wl0 = m.lm_head.forward(xd)?
+            defer wl0.free()
+            bmlx.ffi.eval_one(wl0)?
+        }
+        bmlx.ffi.synchronize()
+        let t4 = std.perf.now_ns()
+        for _ in 0..iters {
+            let lg = m.lm_head.forward(xd)?
+            defer lg.free()
+            bmlx.ffi.async_eval_one(lg)?
+        }
+        bmlx.ffi.synchronize()
+        let lm_ms = (std.perf.now_ns() - t4).to_f64() / idiv
+
+        let sum_ms = hc_ms + gdn_ms + qsa_ms + moe_ms + lm_ms
+        std.sys.Stdio.write_out("XRAY_${tag} (zero-sync ms): 80xHC=${hc_ms} | 30xGDN=${gdn_ms} | 10xQSA=${qsa_ms} | 40xMoE=${moe_ms} (sh+rtr=${moe_sh_ms}, routed=${moe_ms - moe_sh_ms}) | LM=${lm_ms} | SUM=${sum_ms}\n")?
+    }
+
+    // 4. Measure warmed S=8 verify (NO rollback vs WITH rollback) + DFlash2 draft_block breakdown!
+    if m.drafter is .Some(drafter) {
+        let xd7 = bmlx.ffi.zeros([1, 7, 2048], bmlx.ffi.DTYPE_BFLOAT16)?
+        defer xd7.free()
+        bmlx.ffi.eval_one(xd7)?
+        bmlx.ffi.synchronize()
+        let tl7 = std.perf.now_ns()
+        for _ in 0..16u64 {
+            let lg7 = m.lm_head.forward(xd7)?
+            defer lg7.free()
+            bmlx.ffi.async_eval_one(lg7)?
+        }
+        bmlx.ffi.synchronize()
+        let df_lm_ms = (std.perf.now_ns() - tl7).to_f64() / (16.0 * 1_000_000.0)
+        std.sys.Stdio.write_out("XRAY_DF2_LM7: lm_head(M=7)=${df_lm_ms} ms\n")?
+        let v_toks: [u32; 8] = [cur, cur, cur, cur, cur, cur, cur, cur]
+        let dc = DFlash2Cache.new(drafter.layers.len(), 0)
+        defer dc.free()
+        let v_cap: Option<bmlx.ffi.Tensor> = .None
+        defer free_opt_t(move v_cap)
+        // Warmup S=8 + draft
+        {
+            let rb0: Option<VerifyRollback> = .None
+            defer free_opt_rb(move rb0)
+            let lg = m.forward_spec(v_toks, mut cache, true, true, true, mut v_cap, mut rb0)?
+            defer lg.free()
+            bmlx.ffi.eval_one(lg)?
+            let rb_t = std.mem.replace(mut rb0, .None)
+            if move rb_t is .Some(rb) {
+                rollback_sequence_cache(mut cache, move rb, v_toks, 4)?
+                eval_sequence_cache(cache)?
+            }
+            if v_cap is .Some(vc) {
+                let d0 = drafter.draft_block(cur, 8, vc, mut dc, m.embed_tokens, m.lm_head)?
+                defer d0.free()
+                bmlx.ffi.eval_one(d0)?
+            }
+        }
+        bmlx.ffi.synchronize()
+
+        let v_ns: u64 = 0
+        let rb_ns: u64 = 0
+        let dr_ns: u64 = 0
+        let iters: u64 = 16
+        for _ in 0..iters {
+            let rb_i: Option<VerifyRollback> = .None
+            defer free_opt_rb(move rb_i)
+            let tv0 = std.perf.now_ns()
+            let lg = m.forward_spec(v_toks, mut cache, true, true, true, mut v_cap, mut rb_i)?
+            defer lg.free()
+            let argm = bmlx.ffi.argmax_axis(lg, -1, false)?
+            defer argm.free()
+            let tmp_p: [i32; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+            bmlx.ffi.copy_i32(argm, mut tmp_p)?
+            let tv1 = std.perf.now_ns()
+            v_ns += tv1 - tv0
+
+            let rb_t = std.mem.replace(mut rb_i, .None)
+            if move rb_t is .Some(rb) {
+                rollback_sequence_cache(mut cache, move rb, v_toks, 4)?
+                eval_sequence_cache(cache)?
+            }
+            let tv2 = std.perf.now_ns()
+            rb_ns += tv2 - tv1
+
+            if v_cap is .Some(vc) {
+                let sl = bmlx.ffi.slice(vc, [0, 0, 0], [1, 4, vc.dim(2)], [1, 1, 1])?
+                defer sl.free()
+                let di = drafter.draft_block(cur, 8, sl, mut dc, m.embed_tokens, m.lm_head)?
+                defer di.free()
+                let tmp_d: [i32; 7] = [0, 0, 0, 0, 0, 0, 0]
+                bmlx.ffi.copy_i32(di, mut tmp_d)?
+            }
+            let tv3 = std.perf.now_ns()
+            dr_ns += tv3 - tv2
+        }
+        let idiv = iters.to_f64() * 1_000_000.0
+        std.sys.Stdio.write_out("WARM_SPEC_16 (S=8): verify=${v_ns.to_f64()/idiv} ms | rollback_gpu=${rb_ns.to_f64()/idiv} ms | draft=${dr_ns.to_f64()/idiv} ms | total=${(v_ns+rb_ns+dr_ns).to_f64()/idiv} ms\n")?
+    }
+}

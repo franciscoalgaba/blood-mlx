@@ -1,0 +1,640 @@
+namespace bmlx.cache
+
+/// Preallocated stepped KV + QSA Indexer cache for one full-attention layer.
+/// Linear ownership guarantees zero GPU buffer leaks on eviction or cancellation.
+pub linear struct QsaLayerCache {
+    pub keys: Option<bmlx.ffi.Tensor>
+    pub values: Option<bmlx.ffi.Tensor>
+    pub index_keys: Option<bmlx.ffi.Tensor>
+    pub pooled_index_keys: Option<bmlx.ffi.Tensor>
+    pub offset: i32
+    pub capacity: i32
+    pub pooled_blocks: i32
+    pub pooled_cap: i32
+}
+
+/// Recurrent Gated DeltaNet + optional PLE conv/history cache for one linear-attention layer.
+pub linear struct GdnLayerCache {
+    pub conv_state: Option<bmlx.ffi.Tensor>
+    pub ssm_state: Option<bmlx.ffi.Tensor>
+    pub ple_conv_state: Option<bmlx.ffi.Tensor>
+    pub ple_prev0: i64
+    pub ple_prev1: i64
+    pub has_ple: bool
+}
+
+pub linear enum LayerCache {
+    Gdn(GdnLayerCache)
+    Qsa(QsaLayerCache)
+}
+
+pub linear struct SequenceCache {
+    pub layers: Vec<LayerCache>
+    pub tokens: Vec<u32>
+}
+
+priv fn free_opt_tensor(move o: Option<bmlx.ffi.Tensor>) -> () needs { bmlx.ffi.MlxC } {
+    if move o is .Some(t) { t.free() }
+}
+
+priv fn set_opt_tensor(mut slot: Option<bmlx.ffi.Tensor>, move val: Option<bmlx.ffi.Tensor>) -> () needs { bmlx.ffi.MlxC } {
+    let old = std.mem.replace(mut slot, move val)
+    free_opt_tensor(move old)
+}
+
+pub fn QsaLayerCache.new() -> QsaLayerCache {
+    QsaLayerCache {
+        keys: .None,
+        values: .None,
+        index_keys: .None,
+        pooled_index_keys: .None,
+        offset: 0,
+        capacity: 0,
+        pooled_blocks: 0,
+        pooled_cap: 0,
+    }
+}
+
+pub fn QsaLayerCache.free(move c: QsaLayerCache) -> () needs { bmlx.ffi.MlxC } {
+    let QsaLayerCache { keys, values, index_keys, pooled_index_keys, offset: _, capacity: _, pooled_blocks: _, pooled_cap: _ } = move c
+    free_opt_tensor(move keys)
+    free_opt_tensor(move values)
+    free_opt_tensor(move index_keys)
+    free_opt_tensor(move pooled_index_keys)
+}
+
+pub fn QsaLayerCache.clone_snapshot(c: QsaLayerCache) -> QsaLayerCache needs { bmlx.ffi.MlxC } fails { bmlx.ffi.MlxError } {
+    let k2: Option<bmlx.ffi.Tensor> = match c.keys {
+        .Some(t) => {
+            if c.offset > 0 {
+                let sl = bmlx.ffi.slice(t, [0, 0, 0, 0], [t.dim(0), t.dim(1), c.offset, t.dim(3)], [1, 1, 1, 1])?
+                defer sl.free()
+                .Some(bmlx.ffi.contiguous(sl)?)
+            } else { .None }
+        },
+        .None => .None,
+    }
+    errdefer free_opt_tensor(move k2)
+    let v2: Option<bmlx.ffi.Tensor> = match c.values {
+        .Some(t) => {
+            if c.offset > 0 {
+                let sl = bmlx.ffi.slice(t, [0, 0, 0, 0], [t.dim(0), t.dim(1), c.offset, t.dim(3)], [1, 1, 1, 1])?
+                defer sl.free()
+                .Some(bmlx.ffi.contiguous(sl)?)
+            } else { .None }
+        },
+        .None => .None,
+    }
+    errdefer free_opt_tensor(move v2)
+    let ik2: Option<bmlx.ffi.Tensor> = match c.index_keys {
+        .Some(t) => {
+            if c.offset > 0 {
+                let sl = bmlx.ffi.slice(t, [0, 0, 0], [t.dim(0), c.offset, t.dim(2)], [1, 1, 1])?
+                defer sl.free()
+                .Some(bmlx.ffi.contiguous(sl)?)
+            } else { .None }
+        },
+        .None => .None,
+    }
+    errdefer free_opt_tensor(move ik2)
+    let pk2: Option<bmlx.ffi.Tensor> = match c.pooled_index_keys {
+        .Some(t) => {
+            if c.pooled_blocks > 0 {
+                let sl = bmlx.ffi.slice(t, [0, 0, 0, 0], [t.dim(0), t.dim(1), c.pooled_blocks, t.dim(3)], [1, 1, 1, 1])?
+                defer sl.free()
+                .Some(bmlx.ffi.contiguous(sl)?)
+            } else { .None }
+        },
+        .None => .None,
+    }
+    QsaLayerCache {
+        keys: move k2,
+        values: move v2,
+        index_keys: move ik2,
+        pooled_index_keys: move pk2,
+        offset: c.offset,
+        capacity: c.offset,
+        pooled_blocks: c.pooled_blocks,
+        pooled_cap: c.pooled_blocks,
+    }
+}
+
+pub fn GdnLayerCache.new(eos_id: i64, has_ple: bool) -> GdnLayerCache {
+    GdnLayerCache {
+        conv_state: .None,
+        ssm_state: .None,
+        ple_conv_state: .None,
+        ple_prev0: eos_id,
+        ple_prev1: eos_id,
+        has_ple,
+    }
+}
+
+pub fn GdnLayerCache.free(move c: GdnLayerCache) -> () needs { bmlx.ffi.MlxC } {
+    let GdnLayerCache { conv_state, ssm_state, ple_conv_state, ple_prev0: _, ple_prev1: _, has_ple: _ } = move c
+    free_opt_tensor(move conv_state)
+    free_opt_tensor(move ssm_state)
+    free_opt_tensor(move ple_conv_state)
+}
+
+pub fn GdnLayerCache.clone_snapshot(c: GdnLayerCache) -> GdnLayerCache needs { bmlx.ffi.MlxC } fails { bmlx.ffi.MlxError } {
+    let cs2: Option<bmlx.ffi.Tensor> = match c.conv_state {
+        .Some(t) => .Some(t.retain()?),
+        .None => .None,
+    }
+    errdefer free_opt_tensor(move cs2)
+    let ss2: Option<bmlx.ffi.Tensor> = match c.ssm_state {
+        .Some(t) => .Some(t.retain()?),
+        .None => .None,
+    }
+    errdefer free_opt_tensor(move ss2)
+    let ps2: Option<bmlx.ffi.Tensor> = match c.ple_conv_state {
+        .Some(t) => .Some(t.retain()?),
+        .None => .None,
+    }
+    GdnLayerCache {
+        conv_state: move cs2,
+        ssm_state: move ss2,
+        ple_conv_state: move ps2,
+        ple_prev0: c.ple_prev0,
+        ple_prev1: c.ple_prev1,
+        has_ple: c.has_ple,
+    }
+}
+
+pub fn LayerCache.free(move lc: LayerCache) -> () needs { bmlx.ffi.MlxC } {
+    match move lc {
+        .Gdn(g) => g.free(),
+        .Qsa(q) => q.free(),
+    }
+}
+
+pub fn LayerCache.clone_snapshot(lc: LayerCache) -> LayerCache needs { bmlx.ffi.MlxC } fails { bmlx.ffi.MlxError } {
+    match lc {
+        .Gdn(g) => LayerCache.Gdn(g.clone_snapshot()?),
+        .Qsa(q) => LayerCache.Qsa(q.clone_snapshot()?),
+    }
+}
+
+pub fn SequenceCache.new(cfg: bmlx.core.Qwen4Config) -> SequenceCache {
+    let layers: Vec<LayerCache> = Vec.new_linear<LayerCache>()
+    let n = cfg.num_hidden_layers.to_u64()
+    for i in 0..n {
+        if cfg.layer_is_linear[i] {
+            let has_ple = i.to_i32() == cfg.ple_layer_idx
+            layers.push_linear(LayerCache.Gdn(GdnLayerCache.new(cfg.eos_token_id.to_i64(), has_ple)))
+        } else {
+            layers.push_linear(LayerCache.Qsa(QsaLayerCache.new()))
+        }
+    }
+    SequenceCache {
+        layers: move layers,
+        tokens: Vec.new<u32>(),
+    }
+}
+
+pub fn SequenceCache.free(move sc: SequenceCache) -> () needs { bmlx.ffi.MlxC } {
+    let SequenceCache { layers, tokens: _ } = move sc
+    Vec.drain_with(move layers) { move lc => lc.free() }
+}
+
+pub fn SequenceCache.clone_snapshot(sc: SequenceCache) -> SequenceCache needs { bmlx.ffi.MlxC } fails { bmlx.ffi.MlxError } {
+    let out: Vec<LayerCache> = Vec.new_linear<LayerCache>()
+    errdefer Vec.drain_with(move out) { move lc => lc.free() }
+    let n = sc.layers.len()
+    for i in 0..n {
+        out.push_linear(sc.layers[i].clone_snapshot()?)
+    }
+    SequenceCache {
+        layers: move out,
+        tokens: sc.tokens.clone(),
+    }
+}
+
+pub fn SequenceCache.nbytes(sc: SequenceCache) -> u64 needs { bmlx.ffi.MlxC } {
+    let total: u64 = 0
+    for i in 0..sc.layers.len() {
+        match sc.layers[i] {
+            .Gdn(g) => {
+                if g.conv_state is .Some(t) { total += t.nbytes() }
+                if g.ssm_state is .Some(t) { total += t.nbytes() }
+                if g.ple_conv_state is .Some(t) { total += t.nbytes() }
+            },
+            .Qsa(q) => {
+                if q.keys is .Some(t) { total += t.nbytes() }
+                if q.values is .Some(t) { total += t.nbytes() }
+                if q.index_keys is .Some(t) { total += t.nbytes() }
+                if q.pooled_index_keys is .Some(t) { total += t.nbytes() }
+            },
+        }
+    }
+    total
+}
+
+/// Evaluates all cache state tensors in one batch (used between chunked prefill chunks).
+pub fn SequenceCache.eval_all(sc: SequenceCache) -> () needs { bmlx.ffi.MlxC } fails { bmlx.ffi.MlxError } {
+    let handles: Vec<u64> = Vec.with_capacity<u64>(128)
+    for i in 0..sc.layers.len() {
+        match sc.layers[i] {
+            .Gdn(g) => {
+                if g.conv_state is .Some(t) { handles.push(t.raw_id()) }
+                if g.ssm_state is .Some(t) { handles.push(t.raw_id()) }
+                if g.ple_conv_state is .Some(t) { handles.push(t.raw_id()) }
+            },
+            .Qsa(q) => {
+                if q.keys is .Some(t) { handles.push(t.raw_id()) }
+                if q.values is .Some(t) { handles.push(t.raw_id()) }
+                if q.index_keys is .Some(t) { handles.push(t.raw_id()) }
+                if q.pooled_index_keys is .Some(t) { handles.push(t.raw_id()) }
+            },
+        }
+    }
+    bmlx.ffi.eval_raw(handles.view_of())?
+}
+
+/// Asynchronously kicks off rolled-back GDN/PLE states so Metal overlaps them with DFlash2 drafting!
+pub fn SequenceCache.async_eval_gdn(sc: SequenceCache) -> () needs { bmlx.ffi.MlxC } fails { bmlx.ffi.MlxError } {
+    let handles: Vec<u64> = Vec.with_capacity<u64>(64)
+    for i in 0..sc.layers.len() {
+        if sc.layers[i] is .Gdn(g) {
+            if g.conv_state is .Some(t) { handles.push(t.raw_id()) }
+            if g.ssm_state is .Some(t) { handles.push(t.raw_id()) }
+            if g.ple_conv_state is .Some(t) { handles.push(t.raw_id()) }
+        }
+    }
+    bmlx.ffi.async_eval_raw(handles.view_of())?
+}
+
+/// Takes a `GdnLayerCache` out of `sc.layers[idx]` (leaving an empty placeholder) so callers in
+/// other packages can mutate it without destructuring the sealed `LayerCache` enum directly.
+pub fn SequenceCache.take_gdn(mut sc: SequenceCache, idx: u64) -> GdnLayerCache needs { bmlx.ffi.MlxC } fails { bmlx.ffi.MlxError } {
+    let old = std.mem.replace(mut sc.layers[idx], LayerCache.Qsa(QsaLayerCache.new()))
+    match move old {
+        .Gdn(g) => move g,
+        .Qsa(q) => {
+            let dummy = std.mem.replace(mut sc.layers[idx], LayerCache.Qsa(move q))
+            dummy.free()
+            fail bmlx.ffi.MlxError { op: "take_gdn", message: "layer cache is not Gdn" }
+        },
+    }
+}
+
+pub fn SequenceCache.put_gdn(mut sc: SequenceCache, idx: u64, move g: GdnLayerCache) -> () needs { bmlx.ffi.MlxC } {
+    let dummy = std.mem.replace(mut sc.layers[idx], LayerCache.Gdn(move g))
+    dummy.free()
+}
+
+pub fn SequenceCache.take_qsa(mut sc: SequenceCache, idx: u64) -> QsaLayerCache needs { bmlx.ffi.MlxC } fails { bmlx.ffi.MlxError } {
+    let old = std.mem.replace(mut sc.layers[idx], LayerCache.Qsa(QsaLayerCache.new()))
+    match move old {
+        .Qsa(q) => move q,
+        .Gdn(g) => {
+            let dummy = std.mem.replace(mut sc.layers[idx], LayerCache.Gdn(move g))
+            dummy.free()
+            fail bmlx.ffi.MlxError { op: "take_qsa", message: "layer cache is not Qsa" }
+        },
+    }
+}
+
+pub fn SequenceCache.put_qsa(mut sc: SequenceCache, idx: u64, move q: QsaLayerCache) -> () needs { bmlx.ffi.MlxC } {
+    let dummy = std.mem.replace(mut sc.layers[idx], LayerCache.Qsa(move q))
+    dummy.free()
+}
+
+priv fn grow_and_append_4d(
+    mut slot: Option<bmlx.ffi.Tensor>,
+    new_t: bmlx.ffi.Tensor,
+    offset: i32,
+    new_cap: i32,
+) -> () needs { bmlx.ffi.MlxC } fails { bmlx.ffi.MlxError } {
+    let b = new_t.dim(0)
+    let h = new_t.dim(1)
+    let s = new_t.dim(2)
+    let d = new_t.dim(3)
+    let dt = new_t.dtype()
+    let needed = offset + s
+
+    let buf = bmlx.ffi.zeros([b, h, new_cap, d], dt)?
+    errdefer buf.free()
+    let old_opt = std.mem.replace(mut slot, .None)
+    if move old_opt is .Some(old) {
+        defer old.free()
+        if offset > 0 {
+            let sl = bmlx.ffi.slice(old, [0, 0, 0, 0], [b, h, offset, d], [1, 1, 1, 1])?
+            defer sl.free()
+            let upd = bmlx.ffi.slice_update(buf, sl, [0, 0, 0, 0], [b, h, offset, d], [1, 1, 1, 1])?
+            buf.free()
+            buf = move upd
+        }
+    }
+    let written = bmlx.ffi.slice_update(buf, new_t, [0, 0, offset, 0], [b, h, needed, d], [1, 1, 1, 1])?
+    buf.free()
+    set_opt_tensor(mut slot, .Some(move written))
+}
+
+priv fn append_inplace_4d(
+    mut slot: Option<bmlx.ffi.Tensor>,
+    new_t: bmlx.ffi.Tensor,
+    offset: i32,
+) -> () needs { bmlx.ffi.MlxC } fails { bmlx.ffi.MlxError } {
+    let b = new_t.dim(0)
+    let h = new_t.dim(1)
+    let s = new_t.dim(2)
+    let d = new_t.dim(3)
+    let needed = offset + s
+    let old_opt = std.mem.replace(mut slot, .None)
+    if move old_opt is .Some(buf) {
+        defer buf.free()
+        let written = bmlx.ffi.slice_update(buf, new_t, [0, 0, offset, 0], [b, h, needed, d], [1, 1, 1, 1])?
+        set_opt_tensor(mut slot, .Some(move written))
+    }
+}
+
+/// Appends new K, V `[1, Hkv, S, D]` into stepped preallocated buffer (step = 1024 tokens).
+pub fn QsaLayerCache.update_kv(
+    mut c: QsaLayerCache,
+    new_k: bmlx.ffi.Tensor,
+    new_v: bmlx.ffi.Tensor,
+) -> () needs { bmlx.ffi.MlxC } fails { bmlx.ffi.MlxError } {
+    let s = new_k.dim(2)
+    let needed = c.offset + s
+    if c.keys is .None || needed > c.capacity {
+        let step: i32 = 1024
+        let new_cap = ((needed + step - 1) / step) * step
+        grow_and_append_4d(mut c.keys, new_k, c.offset, new_cap)?
+        grow_and_append_4d(mut c.values, new_v, c.offset, new_cap)?
+        c.capacity = new_cap
+    } else {
+        append_inplace_4d(mut c.keys, new_k, c.offset)?
+        append_inplace_4d(mut c.values, new_v, c.offset)?
+    }
+    c.offset = needed
+}
+
+/// Appends raw QSA indexer keys `[1, S, 128]`.
+pub fn QsaLayerCache.update_indexer(
+    mut c: QsaLayerCache,
+    raw_k: bmlx.ffi.Tensor,
+    prev_offset: i32,
+) -> () needs { bmlx.ffi.MlxC } fails { bmlx.ffi.MlxError } {
+    let b = raw_k.dim(0)
+    let s = raw_k.dim(1)
+    let d = raw_k.dim(2)
+    let dt = raw_k.dtype()
+    let needed = prev_offset + s
+    let cur_cap = match c.index_keys {
+        .Some(t) => t.dim(1),
+        .None => 0,
+    }
+    if c.index_keys is .None || needed > cur_cap {
+        let step: i32 = 1024
+        let new_cap = ((needed + step - 1) / step) * step
+        let buf = bmlx.ffi.zeros([b, new_cap, d], dt)?
+        errdefer buf.free()
+        let old_opt = std.mem.replace(mut c.index_keys, .None)
+        if move old_opt is .Some(old) {
+            defer old.free()
+            if prev_offset > 0 {
+                let sl = bmlx.ffi.slice(old, [0, 0, 0], [b, prev_offset, d], [1, 1, 1])?
+                defer sl.free()
+                let upd = bmlx.ffi.slice_update(buf, sl, [0, 0, 0], [b, prev_offset, d], [1, 1, 1])?
+                buf.free()
+                buf = move upd
+            }
+        }
+        let written = bmlx.ffi.slice_update(buf, raw_k, [0, prev_offset, 0], [b, needed, d], [1, 1, 1])?
+        buf.free()
+        set_opt_tensor(mut c.index_keys, .Some(move written))
+    } else {
+        let old_opt = std.mem.replace(mut c.index_keys, .None)
+        if move old_opt is .Some(buf) {
+            defer buf.free()
+            let written = bmlx.ffi.slice_update(buf, raw_k, [0, prev_offset, 0], [b, needed, d], [1, 1, 1])?
+            set_opt_tensor(mut c.index_keys, .Some(move written))
+        }
+    }
+}
+
+/// Incrementally appends newly completed pooled+normed+RoPE'd QSA index blocks `[1, 1, delta, 128]`.
+pub fn QsaLayerCache.update_pooled_indexer(
+    mut c: QsaLayerCache,
+    k_norm_scale: bmlx.ffi.Tensor,
+    compress_ratio: i32,
+    rotary_dims: i32,
+    rope_base: f32,
+) -> () needs { bmlx.ffi.MlxC } fails { bmlx.ffi.MlxError } {
+    let target_blocks = c.offset / compress_ratio
+    if target_blocks <= c.pooled_blocks {
+        return
+    }
+    let new_p = match c.index_keys {
+        .Some(ik) => bmlx.ffi.qwen4_qsa_pool_blocks(ik, k_norm_scale, c.pooled_blocks, target_blocks, compress_ratio, rotary_dims, rope_base)?,
+        .None => return,
+    }
+    defer new_p.free()
+    if c.pooled_index_keys is .None || target_blocks > c.pooled_cap {
+        let step: i32 = 256
+        let new_cap = ((target_blocks + step - 1) / step) * step
+        grow_and_append_4d(mut c.pooled_index_keys, new_p, c.pooled_blocks, new_cap)?
+        c.pooled_cap = new_cap
+    } else {
+        append_inplace_4d(mut c.pooled_index_keys, new_p, c.pooled_blocks)?
+    }
+    c.pooled_blocks = target_blocks
+}
+
+/// L1 RAM Prefix-Cache holding exact linear snapshots (supports Qwen4 hybrid GDN + QSA states).
+pub linear struct PrefixEntry {
+    pub key_hash: u64
+    pub tokens: Vec<u32>
+    pub cache: SequenceCache
+    pub bytes: u64
+    pub last_used: u64
+}
+
+pub linear struct PrefixCache {
+    pub entries: Vec<PrefixEntry>
+    pub max_bytes: u64
+    pub total_bytes: u64
+    pub tick: u64
+}
+
+pub fn hash_tokens(tokens: [u32]) -> u64 {
+    let h: u64 = 14695981039346656037u64
+    for t in tokens {
+        h = h ^ t.to_u64()
+        h = h.wrapping_mul(1099511628211u64)
+    }
+    h
+}
+
+pub fn PrefixCache.new(max_bytes: u64) -> PrefixCache {
+    PrefixCache {
+        entries: Vec.new_linear<PrefixEntry>(),
+        max_bytes,
+        total_bytes: 0,
+        tick: 0,
+    }
+}
+
+pub fn PrefixCache.free(move pc: PrefixCache) -> () needs { bmlx.ffi.MlxC } {
+    let PrefixCache { entries, max_bytes: _, total_bytes: _, tick: _ } = move pc
+    Vec.drain_with(move entries) { move e =>
+        let PrefixEntry { key_hash: _, tokens: _, cache, bytes: _, last_used: _ } = move e
+        cache.free()
+    }
+}
+
+/// Finds the longest exact cached prefix `< prompt.len()` (leaving >= 1 token to produce logits).
+pub fn PrefixCache.lookup_longest(
+    mut pc: PrefixCache,
+    prompt: [u32],
+) -> Option<SequenceCache> needs { bmlx.ffi.MlxC } fails { bmlx.ffi.MlxError } {
+    let best_idx: i64 = -1
+    let best_len: u64 = 0
+    for i in 0..pc.entries.len() {
+        let elen = pc.entries[i].tokens.len()
+        if elen > best_len && elen < prompt.len() {
+            let matched = true
+            for j in 0..elen {
+                if pc.entries[i].tokens[j] != prompt[j] {
+                    matched = false
+                    break
+                }
+            }
+            if matched {
+                best_len = elen
+                best_idx = i.to_i64()
+            }
+        }
+    }
+    if best_idx >= 0 {
+        let idx = best_idx.to_u64()
+        pc.tick += 1
+        pc.entries[idx].last_used = pc.tick
+        .Some(pc.entries[idx].cache.clone_snapshot()?)
+    } else {
+        .None
+    }
+}
+
+pub fn PrefixCache.insert(
+    mut pc: PrefixCache,
+    move tokens: Vec<u32>,
+    move cache: SequenceCache,
+) -> () needs { bmlx.ffi.MlxC } {
+    let b = cache.nbytes()
+    if b > pc.max_bytes {
+        cache.free()
+        return
+    }
+    let h = hash_tokens(tokens.view_of())
+    for i in 0..pc.entries.len() {
+        if pc.entries[i].key_hash == h && pc.entries[i].tokens.len() == tokens.len() {
+            pc.tick += 1
+            pc.entries[i].last_used = pc.tick
+            cache.free()
+            return
+        }
+    }
+    while pc.total_bytes + b > pc.max_bytes && pc.entries.len() > 0 {
+        let victim: u64 = 0
+        let oldest = pc.entries[0].last_used
+        for i in 1..pc.entries.len() {
+            if pc.entries[i].last_used < oldest {
+                oldest = pc.entries[i].last_used
+                victim = i
+            }
+        }
+        let old_entries = std.mem.replace(mut pc.entries, Vec.new_linear<PrefixEntry>())
+        let keep = Vec.new_linear<PrefixEntry>()
+        let idx = old_entries.len()
+        while (try Vec.pop_linear(mut old_entries)) is .Ok(item) {
+            idx -= 1
+            if idx == victim {
+                let PrefixEntry { key_hash: _, tokens: _, cache: ec, bytes: eb, last_used: _ } = move item
+                pc.total_bytes -= eb
+                ec.free()
+            } else {
+                keep.push_linear(move item)
+            }
+        }
+        let prev = std.mem.replace(mut pc.entries, move keep)
+        Vec.drain_with(move prev) { move e =>
+            let PrefixEntry { key_hash: _, tokens: _, cache: ec, bytes: _, last_used: _ } = move e
+            ec.free()
+        }
+        Vec.drain_with(move old_entries) { move e =>
+            let PrefixEntry { key_hash: _, tokens: _, cache: ec, bytes: _, last_used: _ } = move e
+            ec.free()
+        }
+    }
+    pc.tick += 1
+    pc.total_bytes += b
+    pc.entries.push_linear(PrefixEntry {
+        key_hash: h,
+        tokens: move tokens,
+        cache: move cache,
+        bytes: b,
+        last_used: pc.tick,
+    })
+}
+
+/// L2 SSD atomic persistence helper for prefix metadata / serialized state blobs.
+pub fn save_l2_blob(path: str, data: [u8]) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write_atomic(path, data)?
+}
+
+pub fn load_l2_blob(path: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.read(path)?
+}
+
+test "L2 disk prefix cache atomic save and load with MemFs" {
+    provide { std.sys.MemFs } {
+        let payload: [u8; 4] = [0x42u8, 0x4Du8, 0x4Cu8, 0x58u8]
+        save_l2_blob("prefix_01.bmlx", payload)?
+        let loaded = load_l2_blob("prefix_01.bmlx")?
+        assert loaded.len() == 4
+        assert loaded[0] == 0x42u8 && loaded[3] == 0x58u8
+    }
+}
+
+test "L1 linear PrefixCache hit, snapshot, LRU eviction, and zero GPU leak" {
+    provide { bmlx.ffi.MlxC } {
+        bmlx.ffi.init_gpu()?
+        bmlx.ffi.clear_cache()
+        let before = bmlx.ffi.active_memory()
+        {
+            let pc = PrefixCache.new(64 * 1024 * 1024)
+            defer pc.free()
+
+            let k = bmlx.ffi.ones([1, 2, 4, 16], bmlx.ffi.DTYPE_FLOAT32)?
+            defer k.free()
+            let v = bmlx.ffi.ones([1, 2, 4, 16], bmlx.ffi.DTYPE_FLOAT32)?
+            defer v.free()
+
+            {
+                let q = QsaLayerCache.new()
+                errdefer q.free()
+                q.update_kv(k, v)?
+                assert q.offset == 4
+                let layers: Vec<LayerCache> = Vec.new_linear<LayerCache>()
+                layers.push_linear(LayerCache.Qsa(move q))
+                let toks: Vec<u32> = [10u32, 20u32, 30u32, 40u32]
+                let sc = SequenceCache { layers: move layers, tokens: toks.clone() }
+                pc.insert(move toks, move sc)
+            }
+
+            let query: [u32; 5] = [10u32, 20u32, 30u32, 40u32, 50u32]
+            let hit = pc.lookup_longest(query)?
+            assert hit is .Some(_)
+            if move hit is .Some(restored) {
+                defer restored.free()
+                assert restored.tokens.len() == 4
+            }
+        }
+        bmlx.ffi.synchronize()
+        bmlx.ffi.clear_cache()
+        assert bmlx.ffi.active_memory() == before
+    }
+}

@@ -1,0 +1,60 @@
+{
+  "engine": "mlx-serve",
+  "model": "Qwen4-35B-A3B-oQ4e-mtp",
+  "nonce": "run20261225",
+  "tests": {
+    "short_code": {
+      "text": "```python\ndef merge_intervals(intervals):\n    if not intervals:\n        return []\n    intervals.sort()\n    merged = [intervals[0]]\n    for start, end in intervals[1:]:\n        if start <= merged[-1][1]:\n            merged[-1][1] = max(merged[-1][1], end)\n        else:\n            merged.append([start, end])\n    return merged\n\nassert merge_intervals([[1,3],[2,6],[8,10],[15,18]]) == [[1,6],[8,10],[",
+      "stream_chunks": 128,
+      "ttft_ms": 161.51,
+      "total_ms": 730.47,
+      "decode_tps": 223.22,
+      "itl_p50_ms": 0.02,
+      "itl_p95_ms": 20.73,
+      "usage": null
+    },
+    "prefill_2k_cold": {
+      "text": "AURORA-7742-BLOOD",
+      "stream_chunks": 10,
+      "ttft_ms": 1313.65,
+      "total_ms": 1368.64,
+      "decode_tps": 163.66,
+      "itl_p50_ms": 0.02,
+      "itl_p95_ms": 26.41,
+      "usage": null,
+      "needle_pass": true
+    },
+    "prefill_2k_warm": {
+      "text": "**4**",
+      "stream_chunks": 3,
+      "ttft_ms": 65.18,
+      "total_ms": 94.62,
+      "decode_tps": 67.93,
+      "itl_p50_ms": 13.14,
+      "itl_p95_ms": 26.26,
+      "usage": null,
+      "speedup_vs_cold": 20.15
+    },
+    "prefill_4k_qsa": {
+      "text": "COBALT-9183-METAL",
+      "stream_chunks": 11,
+      "ttft_ms": 2833.1,
+      "total_ms": 2915.65,
+      "decode_tps": 121.15,
+      "itl_p50_ms": 0.02,
+      "itl_p95_ms": 28.23,
+      "usage": null,
+      "needle_pass": true
+    },
+    "decode_256": {
+      "text": "1: one\n2: two\n3: three\n4: four\n5: five\n6: six\n7: seven\n8: eight\n9: nine\n10: ten\n11: eleven\n12: twelve\n13: thirteen\n14: fourteen\n15: fifteen\n16: sixteen\n17: seventeen\n18: eighteen\n19: nineteen\n20: twenty\n21: twenty-one\n22: twenty-two\n23: twenty-three\n24: twenty-four\n25: twenty-five\n26: twenty-six\n27: twenty-seven\n28: twenty-eight\n29: twenty-nine\n30: thirty\n31: thirty-one\n32: thirty-two\n33: thirty-three\n34: thirty-four\n35: thirty-five\n36: thirty-six\n37: thirty-seven\n38: thirty-eight\n39: thirty-nine\n40: forty\n41: forty-one\n42: forty-two\n43: forty-three\n44: forty-four\n45: forty-five\n46: forty-six\n47: forty-seven\n48: forty-eight",
+      "stream_chunks": 256,
+      "ttft_ms": 179.55,
+      "total_ms": 1164.25,
+      "decode_tps": 258.96,
+      "itl_p50_ms": 0.02,
+      "itl_p95_ms": 20.78,
+      "usage": null
+    }
+  }
+}

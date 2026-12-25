@@ -1,0 +1,9 @@
+Package {
+    name: "bmlx.models"
+    caps: [.Fs]
+    deps: [
+        Dep { name: "bmlx.ffi", allow_ffi: true },
+        Dep { name: "bmlx.core" },
+        Dep { name: "bmlx.cache", caps: [.Fs], allow_ffi: true },
+    ]
+}

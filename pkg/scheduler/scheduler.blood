@@ -1,0 +1,291 @@
+namespace bmlx.scheduler
+
+// Pure Blood scheduler & speculative rollback state machine (`caps: []`, zero FFI).
+// Verifies KV-page accounting, chunked prefill progress, cancellation cleanup, and
+// speculative accept/rollback invariants exhaustively without needing a GPU.
+
+@derive(Copy, Eq, Show)
+pub enum SeqPhase {
+    Queued
+    Prefill
+    Decode
+    Done
+    Cancelled
+}
+
+@derive(Copy, Eq, Show)
+pub struct SeqSlot {
+    pub id: u32
+    pub phase: SeqPhase
+    pub prompt_len: u32
+    pub prefilled: u32
+    pub generated: u32
+    pub max_tokens: u32
+    pub kv_pages: u32
+}
+
+pub struct SchedulerFsm {
+    pub slots: Vec<SeqSlot>
+    pub total_pages: u32
+    pub used_pages: u32
+    pub page_size: u32
+    pub chunk_size: u32
+    pub max_active: u32
+    pub next_id: u32
+}
+
+pub fn SchedulerFsm.new(total_pages: u32, page_size: u32, chunk_size: u32, max_active: u32) -> SchedulerFsm {
+    SchedulerFsm {
+        slots: Vec.with_capacity<SeqSlot>(16),
+        total_pages,
+        used_pages: 0,
+        page_size,
+        chunk_size,
+        max_active,
+        next_id: 1,
+    }
+}
+
+priv fn pages_for_tokens(tokens: u32, page_size: u32) -> u32 {
+    if tokens == 0 { 0 } else { (tokens + page_size - 1) / page_size }
+}
+
+pub fn SchedulerFsm.submit(mut s: SchedulerFsm, prompt_len: u32, max_tokens: u32) -> u32 {
+    let id = s.next_id
+    s.next_id += 1
+    s.slots.push(SeqSlot {
+        id,
+        phase: .Queued,
+        prompt_len,
+        prefilled: 0,
+        generated: 0,
+        max_tokens,
+        kv_pages: 0,
+    })
+    id
+}
+
+pub fn SchedulerFsm.active_count(s: SchedulerFsm) -> u32 {
+    let c: u32 = 0
+    for i in 0..s.slots.len() {
+        let p = s.slots[i].phase
+        if p is .Prefill || p is .Decode {
+            c += 1
+        }
+    }
+    c
+}
+
+/// Checks core safety invariants:
+/// 1. `used_pages == sum(slot.kv_pages)` (zero KV page leaks)
+/// 2. `used_pages <= total_pages` (never exceeds wired memory budget)
+/// 3. `Done` / `Cancelled` slots hold 0 KV pages
+/// 4. `active_count() <= max_active`
+pub fn SchedulerFsm.invariants_hold(s: SchedulerFsm) -> bool {
+    let sum: u32 = 0
+    let active: u32 = 0
+    for i in 0..s.slots.len() {
+        let sl = s.slots[i]
+        sum += sl.kv_pages
+        if sl.phase is .Done || sl.phase is .Cancelled {
+            if sl.kv_pages != 0 { return false }
+        }
+        if sl.phase is .Prefill || sl.phase is .Decode {
+            active += 1
+        }
+        if sl.prefilled > sl.prompt_len { return false }
+        if sl.generated > sl.max_tokens { return false }
+    }
+    sum == s.used_pages && s.used_pages <= s.total_pages && active <= s.max_active
+}
+
+pub fn SchedulerFsm.cancel(mut s: SchedulerFsm, req_id: u32) -> bool {
+    for i in 0..s.slots.len() {
+        if s.slots[i].id == req_id {
+            let p = s.slots[i].phase
+            if p is .Done || p is .Cancelled {
+                return false
+            }
+            let freed = s.slots[i].kv_pages
+            s.used_pages -= freed
+            s.slots[i].kv_pages = 0
+            s.slots[i].phase = .Cancelled
+            return true
+        }
+    }
+    false
+}
+
+/// Advances one scheduler tick (zero heap allocations on hot path!).
+/// Admits queued requests if KV pages & active slots permit, runs one prefill chunk or one decode step.
+pub fn SchedulerFsm.tick(mut s: SchedulerFsm) -> u32 {
+    let active = s.active_count()
+    // 1. Admit queued requests
+    for i in 0..s.slots.len() {
+        if active >= s.max_active { break }
+        if s.slots[i].phase is .Queued {
+            let first_chunk = if s.slots[i].prompt_len < s.chunk_size { s.slots[i].prompt_len } else { s.chunk_size }
+            let need = pages_for_tokens(first_chunk, s.page_size)
+            if s.used_pages + need <= s.total_pages {
+                s.slots[i].phase = .Prefill
+                active += 1
+            }
+        }
+    }
+
+    // 2. Advance active slots (chunked prefill + decode)
+    let stepped: u32 = 0
+    for i in 0..s.slots.len() {
+        let sl = s.slots[i]
+        if sl.phase is .Prefill {
+            let rem = sl.prompt_len - sl.prefilled
+            let step = if rem < s.chunk_size { rem } else { s.chunk_size }
+            let new_toks = sl.prefilled + step
+            let need_pages = pages_for_tokens(new_toks, s.page_size)
+            let delta = if need_pages > sl.kv_pages { need_pages - sl.kv_pages } else { 0 }
+            if s.used_pages + delta <= s.total_pages {
+                s.used_pages += delta
+                s.slots[i].kv_pages = need_pages
+                s.slots[i].prefilled = new_toks
+                if new_toks == sl.prompt_len {
+                    s.slots[i].phase = .Decode
+                }
+                stepped += 1
+            }
+        } else if sl.phase is .Decode {
+            if sl.generated >= sl.max_tokens {
+                s.used_pages -= sl.kv_pages
+                s.slots[i].kv_pages = 0
+                s.slots[i].phase = .Done
+            } else {
+                let total_toks = sl.prompt_len + sl.generated + 1
+                let need_pages = pages_for_tokens(total_toks, s.page_size)
+                let delta = if need_pages > sl.kv_pages { need_pages - sl.kv_pages } else { 0 }
+                if s.used_pages + delta <= s.total_pages {
+                    s.used_pages += delta
+                    s.slots[i].kv_pages = need_pages
+                    s.slots[i].generated += 1
+                    stepped += 1
+                    if s.slots[i].generated >= sl.max_tokens {
+                        s.used_pages -= s.slots[i].kv_pages
+                        s.slots[i].kv_pages = 0
+                        s.slots[i].phase = .Done
+                    }
+                }
+            }
+        }
+    }
+    stepped
+}
+
+/// Speculative decoding (MTP / DFlash2) verify & rollback accounting.
+@derive(Copy, Eq, Show)
+pub struct SpecStepOutcome {
+    pub accepted: u32
+    pub committed_len: u32
+    pub rolled_back: u32
+}
+
+pub fn verify_speculative_window(
+    committed_before: u32,
+    draft_tokens: [u32],
+    target_tokens: [u32],
+) -> SpecStepOutcome {
+    let k = draft_tokens.len()
+    let accepted: u32 = 0
+    for i in 0..k {
+        if i < target_tokens.len() && draft_tokens[i] == target_tokens[i] {
+            accepted += 1
+        } else {
+            break
+        }
+    }
+    // Bonus token from target at position `accepted` is always valid
+    let committed_len = committed_before + accepted + 1
+    let rolled_back = k.to_u32() - accepted
+    SpecStepOutcome { accepted, committed_len, rolled_back }
+}
+
+/// Zero-heap-allocation guard on hot scheduler decode tick!
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn hot_tick_zero_alloc(mut s: SchedulerFsm) -> u32 {
+    s.tick()
+}
+
+test "scheduler hot tick allocates zero heap bytes and preserves KV invariants" {
+    let s = SchedulerFsm.new(64, 16, 64, 4)
+    let id1 = s.submit(128, 8)
+    let id2 = s.submit(96, 6)
+    let id3 = s.submit(64, 4)
+    assert s.invariants_hold()
+
+    // Run ticks under @budget(max_heap_allocs: 0)
+    for step in 0..30u64 {
+        let _ = hot_tick_zero_alloc(mut s)
+        assert s.invariants_hold()
+        if step == 3 {
+            assert s.cancel(id2)
+            assert s.invariants_hold()
+        }
+    }
+    // All requests must finish or cancel with 0 leaked pages
+    assert s.used_pages == 0
+    assert s.active_count() == 0
+    assert id1 == 1 && id3 == 3
+}
+
+test "property test: random submit/tick/cancel interleavings never leak KV pages" (seed: u64, mut random: std.Tape) {
+    let s = SchedulerFsm.new(32, 16, 32, 3)
+    let ids: Vec<u32> = Vec.with_capacity<u32>(12)
+    for _ in 0..40u64 {
+        let op = random.pick(3)
+        if op == 0 && ids.len() < 10 {
+            let plen = (random.pick(80) + 1).to_u32()
+            let mt = (random.pick(8) + 1).to_u32()
+            let id = s.submit(plen, mt)
+            ids.push(id)
+        } else if op == 1 && ids.len() > 0 {
+            let pick_i = random.pick(ids.len())
+            let _ = s.cancel(ids[pick_i])
+        } else {
+            let _ = s.tick()
+        }
+        assert s.invariants_hold()
+    }
+    // Drain remaining active/queued requests
+    for _ in 0..100u64 {
+        let _ = s.tick()
+        assert s.invariants_hold()
+    }
+    assert s.used_pages == 0
+}
+
+test "speculative decode accept and rollback accounting" {
+    let draft: [u32; 4] = [10, 20, 30, 40]
+    let target: [u32; 5] = [10, 20, 99, 40, 50]
+    let out = verify_speculative_window(100, draft, target)
+    assert out.accepted == 2
+    assert out.committed_len == 103
+    assert out.rolled_back == 2
+}
+
+test "structured concurrency: deterministic request race and cancellation" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let ch = std.sync.Channel.new<u32>(8)
+        defer std.sync.Channel.release(move ch)
+        let sink = ch.sink()
+        defer std.sync.Sink.release(move sink)
+        scope {
+            let t = fork {
+                let s2 = std.sync.Sink.share(sink)
+                let _ = s2.send(42u32)
+                let _ = s2.send(99u32)
+                std.sync.Sink.release(move s2)
+            }
+            let a = ch.recv() ?? 0u32
+            let b = ch.recv() ?? 0u32
+            let _ = std.tasks.Task.join(move t)
+            assert a == 42u32 && b == 99u32
+        }
+    }
+}

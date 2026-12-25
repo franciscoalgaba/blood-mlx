@@ -1,0 +1,80 @@
+namespace bmlx.ffi
+
+test "hello mlx-c on Apple Silicon Metal with zero GPU leak" {
+    provide { MlxC } {
+        init_gpu()?
+        assert metal_available()
+        clear_cache()
+        let mem_before = active_memory()
+
+        {
+            let a_data: [f32; 4] = [1.0, 2.0, 3.0, 4.0]
+            let b_data: [f32; 4] = [5.0, 6.0, 7.0, 8.0]
+            let sh: [i32; 2] = [2, 2]
+            let a = from_f32(a_data, sh)?
+            defer a.free()
+            let b = from_f32(b_data, sh)?
+            defer b.free()
+
+            let c = matmul(a, b)?
+            defer c.free()
+            eval_one(c)?
+
+            let out: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+            copy_f32(c, mut out)?
+            // [[1,2],[3,4]] @ [[5,6],[7,8]] = [[19,22],[43,50]]
+            assert out[0] > 18.9 && out[0] < 19.1
+            assert out[1] > 21.9 && out[1] < 22.1
+            assert out[2] > 42.9 && out[2] < 43.1
+            assert out[3] > 49.9 && out[3] < 50.1
+
+            // Fast RMSNorm check
+            let w_data: [f32; 2] = [1.0, 1.0]
+            let w_sh: [i32; 1] = [2]
+            let w = from_f32(w_data, w_sh)?
+            defer w.free()
+            let rn = fast_rms_norm(a, w, 1e-6)?
+            defer rn.free()
+            eval_one(rn)?
+            assert rn.ndim() == 2
+            assert rn.dim(0) == 2
+            assert rn.dim(1) == 2
+        }
+
+        synchronize()
+        clear_cache()
+        let mem_after = active_memory()
+        assert mem_after == mem_before
+    }
+}
+
+test "fast_gated_delta_update and fast_sdpa smoke on Metal" {
+    provide { MlxC } {
+        init_gpu()?
+        let q_sh: [i32; 4] = [1, 2, 2, 32]
+        let v_sh: [i32; 4] = [1, 2, 4, 32]
+        let g_sh: [i32; 3] = [1, 2, 4]
+        let s_sh: [i32; 4] = [1, 4, 32, 32]
+
+        let q = ones(q_sh, DTYPE_FLOAT32)?
+        defer q.free()
+        let k = ones(q_sh, DTYPE_FLOAT32)?
+        defer k.free()
+        let v = ones(v_sh, DTYPE_FLOAT32)?
+        defer v.free()
+        let g = ones(g_sh, DTYPE_FLOAT32)?
+        defer g.free()
+        let beta = ones(g_sh, DTYPE_FLOAT32)?
+        defer beta.free()
+        let st0 = zeros(s_sh, DTYPE_FLOAT32)?
+        defer st0.free()
+
+        let GdnResult { y, state } = fast_gated_delta_update(q, k, v, g, beta, st0)?
+        defer y.free()
+        defer state.free()
+        eval_one(y)?
+        eval_one(state)?
+        assert y.dim(0) == 1 && y.dim(1) == 2 && y.dim(2) == 4 && y.dim(3) == 32
+        assert state.dim(1) == 4 && state.dim(2) == 32 && state.dim(3) == 32
+    }
+}

@@ -1,0 +1,15 @@
+# Compiled binaries & build artifacts
+/bmlx-serve
+target/
+.blood/
+*.o
+*.a
+*.dylib
+*.so
+
+# Python / OS / Editor
+__pycache__/
+*.pyc
+.DS_Store
+*.log
+*.tmp

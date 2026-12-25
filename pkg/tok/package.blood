@@ -1,0 +1,7 @@
+Package {
+    name: "bmlx.tok"
+    caps: []
+    deps: [
+        Dep { name: "bmlx.core" },
+    ]
+}

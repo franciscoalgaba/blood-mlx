@@ -1,0 +1,480 @@
+namespace bmlx.serve
+
+/// Zero-overhead linear SSE writer ensuring headers are sent before frames and `[DONE]` on close.
+pub linear struct SseWriter {
+    pub fd: std.os.Fd
+}
+
+pub fn SseWriter.begin(move fd: std.os.Fd) -> SseWriter needs { std.sys.Net } fails { std.sys.IoError } {
+    errdefer std.sys.Net.close_quiet(move fd)
+    let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n"
+    let bs: [u8] = hdr
+    send_all_bytes(fd, bs)?
+    SseWriter { fd: move fd }
+}
+
+pub fn SseWriter.send_data(w: SseWriter, json_payload: str) -> bool needs { std.sys.Net } {
+    let buf = std.bytes.Bytes.with_capacity(json_payload.len() + 16)
+    buf.push_str("data: ")
+    buf.push_str(json_payload)
+    buf.push_str("\n\n")
+    (try send_all_bytes(w.fd, buf.view_of())) is .Ok(_)
+}
+
+pub fn SseWriter.finish(move w: SseWriter) -> () needs { std.sys.Net } {
+    let SseWriter { fd } = move w
+    let done: [u8] = "data: [DONE]\n\n"
+    let _ = try send_all_bytes(fd, done)
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn send_all_bytes(fd: std.os.Fd, data: [u8]) -> () needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.send(fd, data)?
+}
+
+priv fn send_json_response(move fd: std.os.Fd, status_line: str, body: str) -> () needs { std.sys.Net } {
+    defer std.sys.Net.close_quiet(move fd)
+    let buf = std.bytes.Bytes.with_capacity(body.len() + 160)
+    buf.push_str("HTTP/1.1 ")
+    buf.push_str(status_line)
+    buf.push_str("\r\nContent-Type: application/json\r\nContent-Length: ")
+    buf.push_u64(body.len())
+    buf.push_str("\r\nConnection: close\r\n\r\n")
+    buf.push_str(body)
+    let _ = try send_all_bytes(fd, buf.view_of())
+}
+
+priv fn json_escape_into(mut out: std.bytes.Bytes, s: str) -> () {
+    let bs: [u8] = s
+    for b in bs {
+        if b == '"' { out.push_str("\\\"") }
+        else if b == '\\' { out.push_str("\\\\") }
+        else if b == '\n' { out.push_str("\\n") }
+        else if b == '\r' { out.push_str("\\r") }
+        else if b == '\t' { out.push_str("\\t") }
+        else if b < 0x20u8 { out.push_str(" ") }
+        else { out.push_byte(b) }
+    }
+}
+
+priv fn read_http_request(fd: std.os.Fd) -> std.bytes.Bytes needs { std.sys.Net } fails { std.sys.IoError } {
+    let buf = std.bytes.Bytes.with_capacity(8192)
+    let header_end: i64 = -1
+    let content_len: u64 = 0
+
+    while true {
+        let n = std.sys.Net.recv(fd, mut buf)?
+        if n == 0 { break }
+        let view = buf.view_of()
+        if header_end < 0 {
+            let vlen = view.len()
+            if vlen >= 4 {
+                for i in 0..(vlen - 3) {
+                    if view[i] == '\r' && view[i + 1] == '\n' && view[i + 2] == '\r' && view[i + 3] == '\n' {
+                        header_end = (i + 4).to_i64()
+                        // Parse Content-Length header
+                        let hdr_str = std.text.from_utf8_slice(view[0..i]) ?? ""
+                        for line in hdr_str.lines() {
+                            if line.starts_with("Content-Length:") || line.starts_with("content-length:") {
+                                let parts = line.split(":")
+                                if parts.len() >= 2 {
+                                    content_len = std.num.parse_u64(parts[1].trim()) ?? 0
+                                }
+                            }
+                        }
+                        break
+                    }
+                }
+            }
+        }
+        if header_end >= 0 {
+            let body_have = buf.len() - header_end.to_u64()
+            if body_have >= content_len {
+                break
+            }
+        }
+        if buf.len() > 32 * 1024 * 1024 {
+            break
+        }
+    }
+    move buf
+}
+
+priv struct ParsedChatReq {
+    pub messages: Vec<bmlx.tok.ChatMessage>
+    pub max_tokens: u32
+    pub temperature: f32
+    pub stream: bool
+    pub enable_thinking: bool
+}
+
+priv fn parse_chat_request(body: [u8]) -> ParsedChatReq fails { std.json.Bad } {
+    let cur = std.json.Cursor.new(body)
+    let max_tokens = cur.i64_or("max_tokens", 256)?.to_u32()
+    let temperature = cur.f64_or("temperature", 0.0)?.to_f32()
+    let stream = cur.bool_or("stream", false)?
+    let enable_thinking = cur.bool_or("enable_thinking", false)?
+
+    if cur.get_field("reasoning_effort")? is .Some(re) {
+        let s = re.as_str() ?? ""
+        if s == "none" || s == "off" {
+            enable_thinking = false
+        } else if s == "low" || s == "medium" || s == "high" || s == "xhigh" {
+            enable_thinking = true
+        }
+    }
+
+    let messages: Vec<bmlx.tok.ChatMessage> = Vec.new<bmlx.tok.ChatMessage>()
+    if cur.get_field("messages")? is .Some(arr) {
+        let a = arr
+        while a.next_elem()? is .Some(item) {
+            let role = if item.get_field("role")? is .Some(r) { r.as_str()? } else { "user" }
+            let content = if item.get_field("content")? is .Some(c) {
+                if c.kind()? is .Str {
+                    c.as_str()?
+                } else {
+                    ""
+                }
+            } else {
+                ""
+            }
+            messages.push(bmlx.tok.ChatMessage { role, content })
+        }
+    }
+    ParsedChatReq { messages, max_tokens, temperature, stream, enable_thinking }
+}
+
+priv fn format_f64_2(v: f64) -> str {
+    let scaled = (v * 100.0).to_i64()
+    let whole = scaled / 100
+    let frac = scaled - whole * 100
+    let abs_f = if frac < 0 { -frac } else { frac }
+    if abs_f < 10 { "$whole.0$abs_f" } else { "$whole.$abs_f" }
+}
+
+priv fn run_cli_bench(
+    model: bmlx.models.Qwen4Model,
+    tok: bmlx.tok.Tokenizer,
+    prompt_text: str,
+    max_tokens: u32,
+    enable_thinking: bool,
+    chunk_size: u64,
+) -> () needs { bmlx.ffi.MlxC, bmlx.core.Telemetry, std.sys.Stdio } fails { bmlx.ffi.MlxError, std.sys.IoError } {
+    let msgs = [bmlx.tok.ChatMessage { role: "user", content: prompt_text.clone() }]
+    let prompt_ids = tok.encode_chat(msgs, enable_thinking)
+    let eos_stop: [u32; 2] = [bmlx.tok.TOK_IM_END, bmlx.tok.TOK_ENDOFTEXT]
+    let pc = bmlx.cache.PrefixCache.new(12u64 * 1024u64 * 1024u64 * 1024u64)
+    defer pc.free()
+
+    let params = bmlx.core.SamplingParams {
+        temperature: 0.0,
+        top_p: 1.0,
+        min_p: 0.0,
+        max_tokens,
+        seed: 42,
+    }
+    let out_ids: Vec<u32> = Vec.with_capacity<u32>(max_tokens.to_u64())
+    let sd = bmlx.tok.StreamDecoder.new()
+
+    std.sys.Stdio.write_out("Prompt tokens: ${prompt_ids.len()}\n--- Output ---\n")?
+    let metrics = model.generate(prompt_ids.view_of(), params, mut pc, chunk_size, eos_stop) { tid =>
+        out_ids.push(tid)
+        let piece = sd.push_token(tok, tid)
+        if !piece.is_empty() {
+            let _ = try std.sys.Stdio.write_out(piece)
+        }
+        true
+    }?
+    let pp_tps = format_f64_2(metrics.prefill_tps())
+    let gen_tps = format_f64_2(metrics.decode_tps())
+    let ttft_ms = format_f64_2(metrics.ttft_ns.to_f64() / 1_000_000.0)
+    let peak_gb = format_f64_2(metrics.peak_bytes.to_f64() / 1_073_741_824.0)
+    std.sys.Stdio.write_out("\n--- Metrics ---\nprompt_tokens=${metrics.prompt_tokens} cached=${metrics.cached_tokens} generated=${metrics.generated_tokens}\nttft_ms=$ttft_ms prefill_tps=$pp_tps decode_tps=$gen_tps peak_gb=$peak_gb\n")?
+    if metrics.spec_steps > 0 {
+        let st = metrics.spec_steps.to_f64()
+        let al = format_f64_2(metrics.spec_accepted.to_f64() / st)
+        let dms = format_f64_2(metrics.spec_draft_ns.to_f64() / (st * 1_000_000.0))
+        let vms = format_f64_2(metrics.spec_verify_ns.to_f64() / (st * 1_000_000.0))
+        let rms = format_f64_2(metrics.spec_rb_ns.to_f64() / (st * 1_000_000.0))
+        std.sys.Stdio.write_out("spec_steps=${metrics.spec_steps} avg_accept=$al draft_ms=$dms verify_ms=$vms rb_ms=$rms\n")?
+    }
+}
+
+priv fn run_http_server(
+    model: bmlx.models.Qwen4Model,
+    tok: bmlx.tok.Tokenizer,
+    model_name: str,
+    port: u16,
+    chunk_size: u64,
+) -> () needs { bmlx.ffi.MlxC, bmlx.core.Telemetry, std.sys.Net, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError, bmlx.ffi.MlxError } {
+    let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }, port }
+    let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 64 })?
+    defer std.sys.Net.close_quiet(move listener)
+
+    let pc = bmlx.cache.PrefixCache.new(12u64 * 1024u64 * 1024u64 * 1024u64)
+    defer pc.free()
+    let eos_stop: [u32; 2] = [bmlx.tok.TOK_IM_END, bmlx.tok.TOK_ENDOFTEXT]
+
+    std.sys.Stdio.write_out("bmlx-serve listening on http://127.0.0.1:$port (model=$model_name, chunk=$chunk_size)\n")?
+
+    while true {
+        let client_fd = std.sys.Net.accept(listener)?
+        let req_bytes = try read_http_request(client_fd)
+        let raw = match move req_bytes {
+            .Ok(b) => move b,
+            .Err(_) => {
+                std.sys.Net.close_quiet(move client_fd)
+                continue
+            },
+        }
+        let view = raw.view_of()
+        // Parse request line
+        let line_end: u64 = 0
+        while line_end < view.len() && view[line_end] != '\r' && view[line_end] != '\n' {
+            line_end += 1
+        }
+        let req_line = std.text.from_utf8_slice(view[0..line_end]) ?? ""
+        let parts = req_line.split(" ")
+        let method = if parts.len() >= 1 { parts[0] } else { "" }
+        let path = if parts.len() >= 2 { parts[1] } else { "" }
+
+        if method == "GET" && (path == "/health" || path == "/healthz") {
+            let mem_gb = format_f64_2(bmlx.ffi.active_memory().to_f64() / 1_073_741_824.0)
+            send_json_response(move client_fd, "200 OK", "{\"status\":\"ok\",\"engine\":\"blood-mlx\",\"model\":\"$model_name\",\"active_gb\":$mem_gb}")
+            continue
+        }
+
+        if method == "GET" && path == "/v1/models" {
+            send_json_response(move client_fd, "200 OK", "{\"object\":\"list\",\"data\":[{\"id\":\"$model_name\",\"object\":\"model\",\"owned_by\":\"blood-mlx\"}]}")
+            continue
+        }
+
+        if method == "POST" && path == "/v1/chat/completions" {
+            // Find body after \r\n\r\n
+            let body_start: u64 = 0
+            if view.len() >= 4 {
+                for i in 0..(view.len() - 3) {
+                    if view[i] == '\r' && view[i + 1] == '\n' && view[i + 2] == '\r' && view[i + 3] == '\n' {
+                        body_start = i + 4
+                        break
+                    }
+                }
+            }
+            let parsed_res = try parse_chat_request(view[body_start..view.len()])
+            let req = match parsed_res {
+                .Ok(r) => r,
+                .Err(_) => {
+                    send_json_response(move client_fd, "400 Bad Request", "{\"error\":{\"message\":\"invalid JSON request\"}}")
+                    continue
+                },
+            }
+            let prompt_ids = tok.encode_chat(req.messages.view_of(), req.enable_thinking)
+            let params = bmlx.core.SamplingParams {
+                temperature: req.temperature,
+                top_p: 1.0,
+                min_p: 0.0,
+                max_tokens: req.max_tokens,
+                seed: 42,
+            }
+
+            if req.stream {
+                let sse_res = try SseWriter.begin(move client_fd)
+                match move sse_res {
+                    .Ok(sse) => {
+                        let sd = bmlx.tok.StreamDecoder.new()
+                        let gen_res = try model.generate(prompt_ids.view_of(), params, mut pc, chunk_size, eos_stop) { tid =>
+                            let piece = sd.push_token(tok, tid)
+                            if piece.is_empty() {
+                                true
+                            } else {
+                                let ev = std.bytes.Bytes.with_capacity(piece.len() + 128)
+                                ev.push_str("{\"id\":\"chatcmpl-bmlx\",\"object\":\"chat.completion.chunk\",\"model\":\"")
+                                ev.push_str(model_name)
+                                ev.push_str("\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"")
+                                json_escape_into(mut ev, piece)
+                                ev.push_str("\"},\"finish_reason\":null}]}")
+                                sse.send_data(ev.to_str() ?? "")
+                            }
+                        }
+                        if gen_res is .Err(e) {
+                            std.sys.Stdio.eprintln("sse error (${e.op}): ${e.message}")
+                        }
+                        sse.finish()
+                    },
+                    .Err(_) => (),
+                }
+            } else {
+                let sd = bmlx.tok.StreamDecoder.new()
+                let content_buf = std.bytes.Bytes.with_capacity(1024)
+                let gen_res = try model.generate(prompt_ids.view_of(), params, mut pc, chunk_size, eos_stop) { tid =>
+                    let piece = sd.push_token(tok, tid)
+                    if !piece.is_empty() {
+                        content_buf.push_str(piece)
+                    }
+                    true
+                }
+                match gen_res {
+                    .Ok(metrics) => {
+                        let text = content_buf.to_str() ?? ""
+                        let resp = std.bytes.Bytes.with_capacity(text.len() + 512)
+                        resp.push_str("{\"id\":\"chatcmpl-bmlx\",\"object\":\"chat.completion\",\"model\":\"")
+                        resp.push_str(model_name)
+                        resp.push_str("\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"")
+                        json_escape_into(mut resp, text)
+                        resp.push_str("\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":")
+                        resp.push_u64(metrics.prompt_tokens.to_u64())
+                        resp.push_str(",\"completion_tokens\":")
+                        resp.push_u64(metrics.generated_tokens.to_u64())
+                        resp.push_str(",\"total_tokens\":")
+                        resp.push_u64((metrics.prompt_tokens + metrics.generated_tokens).to_u64())
+                        resp.push_str(",\"prompt_tokens_details\":{\"cached_tokens\":")
+                        resp.push_u64(metrics.cached_tokens.to_u64())
+                        resp.push_str("}},\"timings\":{\"ttft_ms\":")
+                        resp.push_str(format_f64_2(metrics.ttft_ns.to_f64() / 1_000_000.0))
+                        resp.push_str(",\"prefill_tps\":")
+                        resp.push_str(format_f64_2(metrics.prefill_tps()))
+                        resp.push_str(",\"decode_tps\":")
+                        resp.push_str(format_f64_2(metrics.decode_tps()))
+                        resp.push_str(",\"active_gb\":")
+                        resp.push_str(format_f64_2(metrics.active_bytes.to_f64() / 1_073_741_824.0))
+                        resp.push_str(",\"peak_gb\":")
+                        resp.push_str(format_f64_2(metrics.peak_bytes.to_f64() / 1_073_741_824.0))
+                        resp.push_str("}}")
+                        send_json_response(move client_fd, "200 OK", resp.to_str() ?? "{}")
+                    },
+                    .Err(e) => {
+                        send_json_response(move client_fd, "500 Internal Server Error", "{\"error\":{\"message\":\"${e.op}: ${e.message}\"}}")
+                    },
+                }
+            }
+            continue
+        }
+
+        send_json_response(move client_fd, "404 Not Found", "{\"error\":{\"message\":\"not found\"}}")
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, bmlx.ffi.MlxC, bmlx.core.Telemetry.Null } {
+        let rc = try {
+            let args = std.os.args()
+            let model_dir = ""
+            let model_name = ""
+            let port: u16 = 11235
+            let chunk_size: u64 = 1024
+            let cli_prompt = ""
+            let max_tokens: u32 = 64
+            let enable_thinking = false
+            let run_profile = false
+            let enable_drafter = true
+            let show_help = false
+
+            let i: u64 = 0
+            while i < args.len() {
+                let a = args[i]
+                if a == "--help" || a == "-h" {
+                    show_help = true
+                    i += 1
+                } else if a == "--model" && i + 1 < args.len() {
+                    model_dir = args[i + 1].clone()
+                    i += 2
+                } else if a == "--name" && i + 1 < args.len() {
+                    model_name = args[i + 1].clone()
+                    i += 2
+                } else if a == "--port" && i + 1 < args.len() {
+                    port = (std.num.parse_u64(args[i + 1]) ?? 11235).to_u16()
+                    i += 2
+                } else if a == "--chunk" && i + 1 < args.len() {
+                    chunk_size = std.num.parse_u64(args[i + 1]) ?? 1024
+                    i += 2
+                } else if a == "--prompt" && i + 1 < args.len() {
+                    cli_prompt = args[i + 1].clone()
+                    i += 2
+                } else if a == "--max-tokens" && i + 1 < args.len() {
+                    max_tokens = (std.num.parse_u64(args[i + 1]) ?? 64).to_u32()
+                    i += 2
+                } else if a == "--thinking" {
+                    enable_thinking = true
+                    i += 1
+                } else if a == "--profile" {
+                    run_profile = true
+                    i += 1
+                } else if a == "--no-drafter" {
+                    enable_drafter = false
+                    i += 1
+                } else {
+                    i += 1
+                }
+            }
+
+            if show_help || model_dir.is_empty() {
+                std.sys.Stdio.write_out("Usage: bmlx-serve --model <model_dir> [options]\n\nOptions:\n  --model <dir>       Path to Qwen4-35B-A3B MLX model directory (required)\n  --name <id>         Model ID exposed in /v1/models (default: directory basename)\n  --port <port>       HTTP server port (default: 11235)\n  --chunk <tokens>    Prefill chunk size (default: 1024)\n  --no-drafter        Disable DFlash2 speculative decoding (pure AR mode)\n  --prompt <text>     Run a single CLI prompt benchmark and exit\n  --max-tokens <n>    Max tokens for --prompt mode (default: 64)\n  --thinking          Enable thinking mode for --prompt\n  --profile           Run internal per-subsystem Metal profiler and exit\n  -h, --help          Show this help message\n")?
+                return if show_help { 0u8 } else { 2u8 }
+            }
+
+            if model_name.is_empty() {
+                let parts = model_dir.split("/")
+                let j = parts.len()
+                while j > 0 {
+                    j -= 1
+                    if !parts[j].is_empty() {
+                        model_name = parts[j].clone()
+                        break
+                    }
+                }
+                if model_name.is_empty() {
+                    model_name = "Qwen4-35B-A3B"
+                }
+            }
+
+            let t0 = std.perf.now_ns()
+            std.sys.Stdio.write_out("Loading tokenizer from $model_dir/tiktoken.model...\n")?
+            let tik_bytes = std.sys.Fs.read("$model_dir/tiktoken.model")?
+            let tok = bmlx.tok.load_tiktoken(tik_bytes.view_of())?
+            let t_tok = std.perf.now_ns()
+            std.sys.Stdio.write_out("Tokenizer loaded (${tok.vocab_size} vocab) in ${format_f64_2((t_tok - t0).to_f64() / 1_000_000.0)} ms\n")?
+
+            std.sys.Stdio.write_out("Loading Qwen4-35B-A3B model weights onto Apple Silicon Metal...\n")?
+            let model = bmlx.models.load_qwen4_model_opts(model_dir, enable_drafter)?
+            defer model.free()
+            let t_mod = std.perf.now_ns()
+            let load_s = format_f64_2((t_mod - t_tok).to_f64() / 1_000_000_000.0)
+            let mem_gb = format_f64_2(bmlx.ffi.active_memory().to_f64() / 1_073_741_824.0)
+            let draft_tag = if model.drafter is .Some(_) { "DFlash2 ON (block=8)" } else { "pure AR" }
+            std.sys.Stdio.write_out("Model ready in ${load_s}s (active GPU RAM: ${mem_gb} GB, mode: $draft_tag)\n")?
+
+            if run_profile {
+                let msgs = [bmlx.tok.ChatMessage { role: "user", content: "Write an LRU cache in Rust." }]
+                let p_toks = tok.encode_chat(msgs, false)
+                model.profile_decode(p_toks.view_of())?
+            } else if !cli_prompt.is_empty() {
+                run_cli_bench(model, tok, cli_prompt, max_tokens, enable_thinking, chunk_size)?
+            } else {
+                run_http_server(model, tok, model_name, port, chunk_size)?
+            }
+            0u8
+        } catch {
+            bmlx.ffi.MlxError { op, message } => {
+                std.sys.Stdio.eprintln("bmlx-serve MLX error ($op): $message")
+                1u8
+            },
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("bmlx-serve I/O error")
+                1u8
+            },
+            std.json.Bad { .. } => {
+                std.sys.Stdio.eprintln("bmlx-serve JSON parse error")
+                1u8
+            },
+            std.Malformed { .. } => {
+                std.sys.Stdio.eprintln("bmlx-serve malformed input")
+                1u8
+            },
+            bmlx.core.EngineError { code, message } => {
+                std.sys.Stdio.eprintln("bmlx-serve engine error ($code): $message")
+                1u8
+            },
+        }
+        rc
+    }
+}

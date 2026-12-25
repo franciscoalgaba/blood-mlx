@@ -1,0 +1,15 @@
+Package {
+    name: "bmlx.ffi"
+    caps: []
+    ffi: .Some { value: Ffi {
+        symbols: ["bmlx_*"]
+        macos: Link {
+            c_sources: ["csrc/bmlx_shim.c", "csrc/bmlx_v3_kernels.c"]
+            include_dirs: ["csrc"]
+            c_flags: ["-std=c23", "-O3", "-Wall", "-Wextra", "-I/opt/homebrew/include"]
+            libs: ["mlxc", "mlx"]
+            ld_flags: ["-L/opt/homebrew/lib", "-Wl,-rpath,/opt/homebrew/lib"]
+            frameworks: ["Metal", "Foundation", "Accelerate"]
+        }
+    } }
+}

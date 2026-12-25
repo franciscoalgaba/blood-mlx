@@ -1,0 +1,626 @@
+namespace bmlx.models
+
+/// One causal GQA + GroupedDynamicCausalConv layer of `DFlash2DraftModel`.
+/// Linear weights are quantized to 4-bit g64 at load time (4x smaller bandwidth,
+/// running on hardware SG8 4-bit MMA!) while target verification remains 100% lossless!
+pub linear struct DFlash2Layer {
+    pub input_layernorm: bmlx.ffi.Tensor
+    pub attn_conv_base: bmlx.ffi.Tensor
+    pub attn_conv_proj: QLinear
+    pub qkv: QLinear
+    pub q_norm: bmlx.ffi.Tensor
+    pub k_norm: bmlx.ffi.Tensor
+    pub o_proj: QLinear
+    pub post_attn_layernorm: bmlx.ffi.Tensor
+    pub mlp_conv_base: bmlx.ffi.Tensor
+    pub mlp_conv_proj: QLinear
+    pub mlp_gate_up: QLinear
+    pub mlp_down: QLinear
+}
+
+pub fn DFlash2Layer.free(move l: DFlash2Layer) -> () needs { bmlx.ffi.MlxC } {
+    let DFlash2Layer {
+        input_layernorm, attn_conv_base, attn_conv_proj,
+        qkv, q_norm, k_norm, o_proj,
+        post_attn_layernorm, mlp_conv_base, mlp_conv_proj,
+        mlp_gate_up, mlp_down,
+    } = move l
+    input_layernorm.free()
+    attn_conv_base.free()
+    attn_conv_proj.free()
+    qkv.free()
+    q_norm.free()
+    k_norm.free()
+    o_proj.free()
+    post_attn_layernorm.free()
+    mlp_conv_base.free()
+    mlp_conv_proj.free()
+    mlp_gate_up.free()
+    mlp_down.free()
+}
+
+/// Complete `Qwen4-35B-A3B-DFlash2` block-diffusion drafter (5 Q4-SG8 layers + BF16 CandidateSelector).
+pub linear struct DFlash2Drafter {
+    pub fc: QLinear
+    pub hidden_norm: bmlx.ffi.Tensor
+    pub fused_ctx_kv: QLinear
+    pub layers: Vec<DFlash2Layer>
+    pub norm: bmlx.ffi.Tensor
+    pub sel_hidden_proj_t: bmlx.ffi.Tensor
+    pub sel_pred_cb: bmlx.ffi.Tensor
+    pub sel_succ_cb: bmlx.ffi.Tensor
+    pub block_size: i32
+    pub mask_token_id: i32
+    pub sliding_window: i32
+    pub selector_top_k: i32
+    pub rope_theta: f32
+}
+
+pub fn DFlash2Drafter.free(move d: DFlash2Drafter) -> () needs { bmlx.ffi.MlxC } {
+    let DFlash2Drafter {
+        fc, hidden_norm, fused_ctx_kv, layers, norm,
+        sel_hidden_proj_t, sel_pred_cb, sel_succ_cb,
+        block_size: _, mask_token_id: _, sliding_window: _, selector_top_k: _, rope_theta: _,
+    } = move d
+    fc.free()
+    hidden_norm.free()
+    fused_ctx_kv.free()
+    Vec.drain_with(move layers) { move l => l.free() }
+    norm.free()
+    sel_hidden_proj_t.free()
+    sel_pred_cb.free()
+    sel_succ_cb.free()
+}
+
+/// Pre-allocated stepped sliding-window KV cache (max 2047 active tokens, cap 2560 -> zero concat copies!).
+pub linear struct DFlash2LayerCache {
+    pub keys: Option<bmlx.ffi.Tensor>
+    pub values: Option<bmlx.ffi.Tensor>
+    pub len: i32
+    pub cap: i32
+    pub offset: i32
+}
+
+pub fn DFlash2LayerCache.new(init_offset: i32) -> DFlash2LayerCache {
+    DFlash2LayerCache { keys: .None, values: .None, len: 0, cap: 0, offset: init_offset }
+}
+
+pub fn DFlash2LayerCache.free(move c: DFlash2LayerCache) -> () needs { bmlx.ffi.MlxC } {
+    let DFlash2LayerCache { keys, values, len: _, cap: _, offset: _ } = move c
+    if move keys is .Some(t) { t.free() }
+    if move values is .Some(t) { t.free() }
+}
+
+pub linear struct DFlash2Cache {
+    pub layers: Vec<DFlash2LayerCache>
+}
+
+pub fn DFlash2Cache.new(num_layers: u64, init_offset: i32) -> DFlash2Cache {
+    let layers: Vec<DFlash2LayerCache> = Vec.new_linear<DFlash2LayerCache>()
+    for _ in 0..num_layers {
+        layers.push_linear(DFlash2LayerCache.new(init_offset))
+    }
+    DFlash2Cache { layers: move layers }
+}
+
+pub fn DFlash2Cache.free(move c: DFlash2Cache) -> () needs { bmlx.ffi.MlxC } {
+    let DFlash2Cache { layers } = move c
+    Vec.drain_with(move layers) { move l => l.free() }
+}
+
+priv fn transpose_eval(t: bmlx.ffi.Tensor) -> bmlx.ffi.Tensor needs { bmlx.ffi.MlxC } fails { bmlx.ffi.MlxError } {
+    let tr = bmlx.ffi.transpose(t, [1, 0])?
+    defer tr.free()
+    let c = bmlx.ffi.contiguous(tr)?
+    errdefer c.free()
+    bmlx.ffi.eval_one(c)?
+    move c
+}
+
+priv fn quantize_drafter_linear(w: bmlx.ffi.Tensor, bits: i32) -> QLinear needs { bmlx.ffi.MlxC } fails { bmlx.ffi.MlxError } {
+    let s_opt: Option<bmlx.ffi.Tensor> = .None
+    defer { if move s_opt is .Some(t) { t.free() } }
+    let b_opt: Option<bmlx.ffi.Tensor> = .None
+    defer { if move b_opt is .Some(t) { t.free() } }
+    let wq = bmlx.ffi.quantize_qlinear_into(w, 64, bits, mut s_opt, mut b_opt)?
+    errdefer wq.free()
+    let sc = match std.mem.replace(mut s_opt, .None) {
+        .Some(t) => move t,
+        .None => fail bmlx.ffi.MlxError { op: "q_df2", message: "missing scales" },
+    }
+    errdefer sc.free()
+    let bi = match std.mem.replace(mut b_opt, .None) {
+        .Some(t) => move t,
+        .None => fail bmlx.ffi.MlxError { op: "q_df2", message: "missing biases" },
+    }
+    QLinear { weight: move wq, scales: move sc, biases: move bi, bits, group_size: 64 }
+}
+
+/// Attempts to load `<model_dir>/drafter/model.safetensors` if it exists.
+pub fn try_load_dflash2(
+    model_dir: str,
+) -> Option<DFlash2Drafter> needs { bmlx.ffi.MlxC } fails { bmlx.ffi.MlxError } {
+    let path = "$model_dir/drafter/model.safetensors"
+    let sm = match try bmlx.ffi.load_safetensors(path) {
+        .Ok(m) => move m,
+        .Err(_) => return .None,
+    }
+    defer sm.free()
+
+    let draft_bits: i32 = 4
+
+    let fc_raw = sm.get("fc.weight")?
+    defer fc_raw.free()
+    let fc = quantize_drafter_linear(fc_raw, draft_bits)?
+    errdefer fc.free()
+
+    let hidden_norm = sm.get("hidden_norm.weight")?
+    errdefer hidden_norm.free()
+    bmlx.ffi.eval_one(hidden_norm)?
+
+    let norm = sm.get("norm.weight")?
+    errdefer norm.free()
+    bmlx.ffi.eval_one(norm)?
+
+    let hp_raw = sm.get("candidate_selector.hidden_projection.weight")?
+    defer hp_raw.free()
+    let sel_hidden_proj_t = transpose_eval(hp_raw)?
+    errdefer sel_hidden_proj_t.free()
+
+    let sel_pred_cb = sm.get("candidate_selector.predecessor_codebook")?
+    errdefer sel_pred_cb.free()
+    let sel_succ_cb = sm.get("candidate_selector.successor_codebook")?
+    errdefer sel_succ_cb.free()
+    bmlx.ffi.eval_raw([sel_pred_cb.raw_id(), sel_succ_cb.raw_id()])?
+
+    let layers: Vec<DFlash2Layer> = Vec.new_linear<DFlash2Layer>()
+    errdefer Vec.drain_with(move layers) { move l => l.free() }
+
+    let ctx_kv_parts: Vec<bmlx.ffi.Tensor> = Vec.new_linear<bmlx.ffi.Tensor>()
+    defer Vec.drain_with(move ctx_kv_parts) { move t => t.free() }
+
+    for li in 0..5u64 {
+        let p = "layers.$li"
+        let in_ln = sm.get("$p.input_layernorm.weight")?
+        errdefer in_ln.free()
+        let ac_base = sm.get("$p.attention_conv.base_kernel")?
+        errdefer ac_base.free()
+        let ac_p_raw = sm.get("$p.attention_conv.kernel_projection.weight")?
+        defer ac_p_raw.free()
+        let attn_conv_proj = quantize_drafter_linear(ac_p_raw, 8)?
+        errdefer attn_conv_proj.free()
+
+        let qw = sm.get("$p.self_attn.q_proj.weight")?
+        defer qw.free()
+        let kw = sm.get("$p.self_attn.k_proj.weight")?
+        let vw = try { sm.get("$p.self_attn.v_proj.weight")? } catch { e => { kw.free(); fail e } }
+
+        let qkv = try {
+            let kv = bmlx.ffi.concat2(kw, vw, 0)?
+            defer kv.free()
+            let qkv_raw = bmlx.ffi.concat2(qw, kv, 0)?
+            defer qkv_raw.free()
+            quantize_drafter_linear(qkv_raw, draft_bits)?
+        } catch {
+            e => {
+                kw.free()
+                vw.free()
+                fail e
+            }
+        }
+        errdefer qkv.free()
+
+        ctx_kv_parts.push_linear(move kw)
+        ctx_kv_parts.push_linear(move vw)
+
+        let q_norm = sm.get("$p.self_attn.q_norm.weight")?
+        errdefer q_norm.free()
+        let k_norm = sm.get("$p.self_attn.k_norm.weight")?
+        errdefer k_norm.free()
+
+        let ow_raw = sm.get("$p.self_attn.o_proj.weight")?
+        defer ow_raw.free()
+        let o_proj = quantize_drafter_linear(ow_raw, draft_bits)?
+        errdefer o_proj.free()
+
+        let post_ln = sm.get("$p.post_attention_layernorm.weight")?
+        errdefer post_ln.free()
+        let mc_base = sm.get("$p.mlp_conv.base_kernel")?
+        errdefer mc_base.free()
+        let mc_p_raw = sm.get("$p.mlp_conv.kernel_projection.weight")?
+        defer mc_p_raw.free()
+        let mlp_conv_proj = quantize_drafter_linear(mc_p_raw, 8)?
+        errdefer mlp_conv_proj.free()
+
+        let mlp_gate_up = {
+            let gw = sm.get("$p.mlp.gate_proj.weight")?
+            defer gw.free()
+            let uw = sm.get("$p.mlp.up_proj.weight")?
+            defer uw.free()
+            let gu = bmlx.ffi.concat2(gw, uw, 0)?
+            defer gu.free()
+            quantize_drafter_linear(gu, draft_bits)?
+        }
+        errdefer mlp_gate_up.free()
+
+        let dw_raw = sm.get("$p.mlp.down_proj.weight")?
+        defer dw_raw.free()
+        let mlp_down = quantize_drafter_linear(dw_raw, draft_bits)?
+        errdefer mlp_down.free()
+
+        bmlx.ffi.eval_raw([in_ln.raw_id(), ac_base.raw_id(), q_norm.raw_id(), k_norm.raw_id(), post_ln.raw_id(), mc_base.raw_id()])?
+
+        layers.push_linear(DFlash2Layer {
+            input_layernorm: move in_ln,
+            attn_conv_base: move ac_base,
+            attn_conv_proj: move attn_conv_proj,
+            qkv: move qkv,
+            q_norm: move q_norm,
+            k_norm: move k_norm,
+            o_proj: move o_proj,
+            post_attn_layernorm: move post_ln,
+            mlp_conv_base: move mc_base,
+            mlp_conv_proj: move mlp_conv_proj,
+            mlp_gate_up: move mlp_gate_up,
+            mlp_down: move mlp_down,
+        })
+    }
+
+    let fused_ctx_kv = {
+        let hs: Vec<u64> = Vec.with_capacity<u64>(ctx_kv_parts.len())
+        for j in 0..ctx_kv_parts.len() {
+            hs.push(ctx_kv_parts[j].raw_id())
+        }
+        let cat = bmlx.ffi.concat10(hs.view_of(), 0)?
+        defer cat.free()
+        quantize_drafter_linear(cat, draft_bits)?
+    }
+
+    .Some(DFlash2Drafter {
+        fc: move fc,
+        hidden_norm: move hidden_norm,
+        fused_ctx_kv: move fused_ctx_kv,
+        layers: move layers,
+        norm: move norm,
+        sel_hidden_proj_t: move sel_hidden_proj_t,
+        sel_pred_cb: move sel_pred_cb,
+        sel_succ_cb: move sel_succ_cb,
+        block_size: 8,
+        mask_token_id: 248077,
+        sliding_window: 2048,
+        selector_top_k: 16,
+        rope_theta: 10000000.0,
+    })
+}
+
+priv fn append_stepped_sliding_kv(
+    mut lc: DFlash2LayerCache,
+    new_k: bmlx.ffi.Tensor,
+    new_v: bmlx.ffi.Tensor,
+    max_keep: i32,
+) -> () needs { bmlx.ffi.MlxC } fails { bmlx.ffi.MlxError } {
+    let s = new_k.dim(2)
+    if s <= 0 { return }
+    let cap_target: i32 = 2560
+    let needed = lc.len + s
+    if lc.keys is .None || lc.values is .None {
+        let kbuf = bmlx.ffi.zeros([1, 2, cap_target, 128], bmlx.ffi.DTYPE_BFLOAT16)?
+        errdefer kbuf.free()
+        let vbuf = bmlx.ffi.zeros([1, 2, cap_target, 128], bmlx.ffi.DTYPE_BFLOAT16)?
+        errdefer vbuf.free()
+        let keep_s = if s > max_keep { max_keep } else { s }
+        let k_src = if s > max_keep {
+            bmlx.ffi.slice(new_k, [0, 0, s - max_keep, 0], [1, 2, s, 128], [1, 1, 1, 1])?
+        } else {
+            new_k.retain()?
+        }
+        defer k_src.free()
+        let v_src = if s > max_keep {
+            bmlx.ffi.slice(new_v, [0, 0, s - max_keep, 0], [1, 2, s, 128], [1, 1, 1, 1])?
+        } else {
+            new_v.retain()?
+        }
+        defer v_src.free()
+        let kw = bmlx.ffi.slice_update(kbuf, k_src, [0, 0, 0, 0], [1, 2, keep_s, 128], [1, 1, 1, 1])?
+        errdefer kw.free()
+        let vw = bmlx.ffi.slice_update(vbuf, v_src, [0, 0, 0, 0], [1, 2, keep_s, 128], [1, 1, 1, 1])?
+        kbuf.free()
+        vbuf.free()
+        let ok = std.mem.replace(mut lc.keys, .Some(move kw))
+        if move ok is .Some(t) { t.free() }
+        let ov = std.mem.replace(mut lc.values, .Some(move vw))
+        if move ov is .Some(t) { t.free() }
+        lc.len = keep_s
+        lc.cap = cap_target
+        return
+    }
+    if needed <= lc.cap {
+        let k_old = std.mem.replace(mut lc.keys, .None)
+        if move k_old is .Some(kb) {
+            defer kb.free()
+            let kw = bmlx.ffi.slice_update(kb, new_k, [0, 0, lc.len, 0], [1, 2, needed, 128], [1, 1, 1, 1])?
+            let prev_k = std.mem.replace(mut lc.keys, .Some(move kw))
+            if move prev_k is .Some(t) { t.free() }
+        }
+        let v_old = std.mem.replace(mut lc.values, .None)
+        if move v_old is .Some(vb) {
+            defer vb.free()
+            let vw = bmlx.ffi.slice_update(vb, new_v, [0, 0, lc.len, 0], [1, 2, needed, 128], [1, 1, 1, 1])?
+            let prev_v = std.mem.replace(mut lc.values, .Some(move vw))
+            if move prev_v is .Some(t) { t.free() }
+        }
+        lc.len = needed
+        return
+    }
+    // Compact sliding window back to [0..max_keep] inside cap_target buffer (happens only once per ~512 tokens!)
+    let keep_old = if max_keep > s { max_keep - s } else { 0 }
+    let old_start = if lc.len > keep_old { lc.len - keep_old } else { 0 }
+    let actual_old = lc.len - old_start
+    let keep_new = if s > max_keep { max_keep } else { s }
+    let new_len = actual_old + keep_new
+
+    let k_old = std.mem.replace(mut lc.keys, .None)
+    if move k_old is .Some(kb) {
+        defer kb.free()
+        let kbuf = bmlx.ffi.zeros([1, 2, cap_target, 128], bmlx.ffi.DTYPE_BFLOAT16)?
+        errdefer kbuf.free()
+        let k1 = if actual_old > 0 {
+            let sl = bmlx.ffi.slice(kb, [0, 0, old_start, 0], [1, 2, lc.len, 128], [1, 1, 1, 1])?
+            defer sl.free()
+            bmlx.ffi.slice_update(kbuf, sl, [0, 0, 0, 0], [1, 2, actual_old, 128], [1, 1, 1, 1])?
+        } else {
+            kbuf.retain()?
+        }
+        defer k1.free()
+        let k_src = if s > max_keep {
+            bmlx.ffi.slice(new_k, [0, 0, s - max_keep, 0], [1, 2, s, 128], [1, 1, 1, 1])?
+        } else {
+            new_k.retain()?
+        }
+        defer k_src.free()
+        let kw = bmlx.ffi.slice_update(k1, k_src, [0, 0, actual_old, 0], [1, 2, new_len, 128], [1, 1, 1, 1])?
+        kbuf.free()
+        let prev_k = std.mem.replace(mut lc.keys, .Some(move kw))
+        if move prev_k is .Some(t) { t.free() }
+    }
+    let v_old = std.mem.replace(mut lc.values, .None)
+    if move v_old is .Some(vb) {
+        defer vb.free()
+        let vbuf = bmlx.ffi.zeros([1, 2, cap_target, 128], bmlx.ffi.DTYPE_BFLOAT16)?
+        errdefer vbuf.free()
+        let v1 = if actual_old > 0 {
+            let sl = bmlx.ffi.slice(vb, [0, 0, old_start, 0], [1, 2, lc.len, 128], [1, 1, 1, 1])?
+            defer sl.free()
+            bmlx.ffi.slice_update(vbuf, sl, [0, 0, 0, 0], [1, 2, actual_old, 128], [1, 1, 1, 1])?
+        } else {
+            vbuf.retain()?
+        }
+        defer v1.free()
+        let v_src = if s > max_keep {
+            bmlx.ffi.slice(new_v, [0, 0, s - max_keep, 0], [1, 2, s, 128], [1, 1, 1, 1])?
+        } else {
+            new_v.retain()?
+        }
+        defer v_src.free()
+        let vw = bmlx.ffi.slice_update(v1, v_src, [0, 0, actual_old, 0], [1, 2, new_len, 128], [1, 1, 1, 1])?
+        vbuf.free()
+        let prev_v = std.mem.replace(mut lc.values, .Some(move vw))
+        if move prev_v is .Some(t) { t.free() }
+    }
+    lc.len = new_len
+    lc.cap = cap_target
+}
+
+priv fn push_context_to_cache(
+    d: DFlash2Drafter,
+    target_hidden: bmlx.ffi.Tensor,
+    mut draft_cache: DFlash2Cache,
+) -> () needs { bmlx.ffi.MlxC } fails { bmlx.ffi.MlxError } {
+    let keep_ctx = d.sliding_window - 1 // 2047
+    let raw_s = target_hidden.dim(1)
+    if raw_s <= 0 { return }
+    let skip = if raw_s > keep_ctx { raw_s - keep_ctx } else { 0 }
+    let s_ctx = raw_s - skip
+
+    let trimmed_hidden = if skip > 0 {
+        bmlx.ffi.slice(target_hidden, [0, skip, 0], [1, raw_s, target_hidden.dim(2)], [1, 1, 1])?
+    } else {
+        target_hidden.retain()?
+    }
+    defer trimmed_hidden.free()
+
+    let ctx_proj = d.fc.forward(trimmed_hidden)?
+    defer ctx_proj.free()
+    let h_ctx = bmlx.ffi.fast_rms_norm(ctx_proj, d.hidden_norm, 1e-6)?
+    defer h_ctx.free()
+    let all_ctx_kv = d.fused_ctx_kv.forward(h_ctx)? // [1, s_ctx, 2560]
+    defer all_ctx_kv.free()
+
+    // ONE Metal launch replaces 35 MLX ops across all 5 layers!
+    let ks: Vec<bmlx.ffi.Tensor> = Vec.new_linear<bmlx.ffi.Tensor>()
+    defer Vec.drain_with(move ks) { move t => t.free() }
+    let vs: Vec<bmlx.ffi.Tensor> = Vec.new_linear<bmlx.ffi.Tensor>()
+    defer Vec.drain_with(move vs) { move t => t.free() }
+    bmlx.ffi.dflash2_ctx_kv_prep_all5_into(
+        all_ctx_kv,
+        d.layers[0].k_norm, d.layers[1].k_norm, d.layers[2].k_norm, d.layers[3].k_norm, d.layers[4].k_norm,
+        draft_cache.layers[0].offset + skip,
+        draft_cache.layers[1].offset + skip,
+        draft_cache.layers[2].offset + skip,
+        draft_cache.layers[3].offset + skip,
+        draft_cache.layers[4].offset + skip,
+        mut ks, mut vs,
+    )?
+
+    for li in 0..5u64 {
+        let off = draft_cache.layers[li].offset + skip
+        append_stepped_sliding_kv(mut draft_cache.layers[li], ks[li], vs[li], keep_ctx)?
+        draft_cache.layers[li].offset = off + s_ctx
+    }
+}
+
+/// Feeds context-only target hidden states into DFlash2Cache during chunked prefill (no proposal step).
+pub fn DFlash2Drafter.prefill_context(
+    d: DFlash2Drafter,
+    target_hidden: bmlx.ffi.Tensor,
+    mut draft_cache: DFlash2Cache,
+) -> () needs { bmlx.ffi.MlxC } fails { bmlx.ffi.MlxError } {
+    push_context_to_cache(d, target_hidden, mut draft_cache)?
+    let handles: Vec<u64> = Vec.with_capacity<u64>(10)
+    for li in 0..d.layers.len() {
+        if draft_cache.layers[li].keys is .Some(tk) { handles.push(tk.raw_id()) }
+        if draft_cache.layers[li].values is .Some(tv) { handles.push(tv.raw_id()) }
+    }
+    bmlx.ffi.eval_raw(handles.view_of())?
+}
+
+/// Runs ONE parallel 5-layer Q4-SG8 DFlash2 forward pass + CandidateSelector, returning `[block_size - 1]` int32 draft token IDs.
+/// `target_hidden_opt` may be `.None` when `prefill_context` already ingested the prompt context!
+pub fn DFlash2Drafter.draft_block_opt(
+    d: DFlash2Drafter,
+    anchor_id: u32,
+    block_size: i32,
+    target_hidden_opt: Option<bmlx.ffi.Tensor>,
+    mut draft_cache: DFlash2Cache,
+    embed_tokens: QLinear,
+    lm_head: QLinear,
+) -> bmlx.ffi.Tensor needs { bmlx.ffi.MlxC } fails { bmlx.ffi.MlxError } {
+    let l = if block_size >= 2 && block_size <= 8 { block_size } else { d.block_size }
+    let keep_ctx = d.sliding_window - 1 // 2047
+
+    if target_hidden_opt is .Some(th) {
+        push_context_to_cache(d, th, mut draft_cache)?
+    }
+
+    // Proposal tokens: [anchor, <|MASK|> x (l - 1)]
+    let prop_vec: Vec<i32> = Vec.with_capacity<i32>(l.to_u64())
+    prop_vec.push(anchor_id.to_i32())
+    for _ in 1..l.to_u64() {
+        prop_vec.push(d.mask_token_id)
+    }
+    let prop_t = bmlx.ffi.from_i32(prop_vec.view_of(), [1, l])?
+    defer prop_t.free()
+    let x = embed_tokens.embed(prop_t, bmlx.ffi.DTYPE_BFLOAT16)? // [1, l, 2048]
+    defer x.free()
+
+    let attn_scale: f32 = 0.0883883476 // 1 / sqrt(128)
+    let n_layers = d.layers.len()
+    for li in 0..n_layers {
+        let cur_off = draft_cache.layers[li].offset
+
+        // 1. Attention dynamic conv prepare
+        let ln1 = bmlx.ffi.fast_rms_norm(x, d.layers[li].input_layernorm, 1e-6)?
+        defer ln1.free()
+        let dyn1 = d.layers[li].attn_conv_proj.forward(ln1)?
+        defer dyn1.free()
+        let x_prep = bmlx.ffi.dflash2_conv_prep(ln1, dyn1, d.layers[li].attn_conv_base)?
+        defer x_prep.free()
+
+        // 2. Proposal Q, K, V in ONE fused Metal kernel (split + RMSNorm + NeoX RoPE + transpose)!
+        let qkv = d.layers[li].qkv.forward(x_prep)? // [1, l, 2560] via SG8 4-bit!
+        defer qkv.free()
+        let pk_opt: Option<bmlx.ffi.Tensor> = .None
+        defer { if move pk_opt is .Some(t) { t.free() } }
+        let pv_opt: Option<bmlx.ffi.Tensor> = .None
+        defer { if move pv_opt is .Some(t) { t.free() } }
+        let q_rot = bmlx.ffi.dflash2_qkv_prep_into(
+            qkv, d.layers[li].q_norm, d.layers[li].k_norm, cur_off,
+            mut pk_opt, mut pv_opt,
+        )?
+        defer q_rot.free()
+
+        // 3. Slice active sliding context [start..len] + concat proposal KV (zero copy of cache!)
+        let clen = draft_cache.layers[li].len
+        let cstart = if clen > keep_ctx { clen - keep_ctx } else { 0 }
+        let k_full = if pk_opt is .Some(pk_rot) {
+            if clen > cstart && draft_cache.layers[li].keys is .Some(kb) {
+                let ck_act = bmlx.ffi.slice(kb, [0, 0, cstart, 0], [1, 2, clen, 128], [1, 1, 1, 1])?
+                defer ck_act.free()
+                bmlx.ffi.concat2(ck_act, pk_rot, 2)?
+            } else {
+                pk_rot.retain()?
+            }
+        } else {
+            fail bmlx.ffi.MlxError { op: "df2_pk", message: "missing pk" }
+        }
+        defer k_full.free()
+        let v_full = if pv_opt is .Some(pv_t) {
+            if clen > cstart && draft_cache.layers[li].values is .Some(vb) {
+                let cv_act = bmlx.ffi.slice(vb, [0, 0, cstart, 0], [1, 2, clen, 128], [1, 1, 1, 1])?
+                defer cv_act.free()
+                bmlx.ffi.concat2(cv_act, pv_t, 2)?
+            } else {
+                pv_t.retain()?
+            }
+        } else {
+            fail bmlx.ffi.MlxError { op: "df2_pv", message: "missing pv" }
+        }
+        defer v_full.free()
+
+        let total_len = k_full.dim(2)
+        let attn_out = if total_len <= d.sliding_window {
+            bmlx.ffi.fast_sdpa_causal(q_rot, k_full, v_full, attn_scale)?
+        } else {
+            let mask = bmlx.ffi.dflash2_sliding_mask(l, total_len, d.sliding_window)?
+            defer mask.free()
+            bmlx.ffi.fast_sdpa_mask(q_rot, k_full, v_full, attn_scale, mask)?
+        }
+        defer attn_out.free()
+
+        let o_tr = bmlx.ffi.transpose(attn_out, [0, 2, 1, 3])?
+        defer o_tr.free()
+        let o_flat = bmlx.ffi.reshape(o_tr, [1, l, 2048])?
+        defer o_flat.free()
+        let o_proj = d.layers[li].o_proj.forward(o_flat)?
+        defer o_proj.free()
+
+        let x1 = bmlx.ffi.dflash2_conv_finish_add(x, o_proj, dyn1, d.layers[li].attn_conv_base)?
+        let old_x1 = std.mem.replace(mut x, move x1)
+        old_x1.free()
+
+        // 4. MLP dynamic conv prepare + fused gate/up SwiGLU + down + finish_add (Q4-SG8!)
+        let ln2 = bmlx.ffi.fast_rms_norm(x, d.layers[li].post_attn_layernorm, 1e-6)?
+        defer ln2.free()
+        let dyn2 = d.layers[li].mlp_conv_proj.forward(ln2)?
+        defer dyn2.free()
+        let m_prep = bmlx.ffi.dflash2_conv_prep(ln2, dyn2, d.layers[li].mlp_conv_base)?
+        defer m_prep.free()
+        let m_gu = d.layers[li].mlp_gate_up.forward(m_prep)?
+        defer m_gu.free()
+        let m_act = bmlx.ffi.qwen4_swiglu_fused(m_gu)?
+        defer m_act.free()
+        let m_out = d.layers[li].mlp_down.forward(m_act)?
+        defer m_out.free()
+
+        let x2 = bmlx.ffi.dflash2_conv_finish_add(x, m_out, dyn2, d.layers[li].mlp_conv_base)?
+        let old_x2 = std.mem.replace(mut x, move x2)
+        old_x2.free()
+    }
+
+    // Final norm on proposals [1..l] -> shared target lm_head (SG8 6-bit!) -> CandidateSelector!
+    let x_tail = bmlx.ffi.slice(x, [0, 1, 0], [1, l, 2048], [1, 1, 1])?
+    defer x_tail.free()
+    let h_out = bmlx.ffi.fast_rms_norm(x_tail, d.norm, 1e-6)?
+    defer h_out.free()
+    let logits = lm_head.forward(h_out)?
+    defer logits.free()
+
+    bmlx.ffi.dflash2_candidate_select(
+        h_out, logits, anchor_id.to_i32(),
+        d.sel_hidden_proj_t, d.sel_pred_cb, d.sel_succ_cb, d.selector_top_k,
+    )?
+}
+
+pub fn DFlash2Drafter.draft_block(
+    d: DFlash2Drafter,
+    anchor_id: u32,
+    block_size: i32,
+    target_hidden: bmlx.ffi.Tensor,
+    mut draft_cache: DFlash2Cache,
+    embed_tokens: QLinear,
+    lm_head: QLinear,
+) -> bmlx.ffi.Tensor needs { bmlx.ffi.MlxC } fails { bmlx.ffi.MlxError } {
+    let opt: Option<bmlx.ffi.Tensor> = .Some(target_hidden.retain()?)
+    defer { if move opt is .Some(t) { t.free() } }
+    d.draft_block_opt(anchor_id, block_size, opt, mut draft_cache, embed_tokens, lm_head)?
+}

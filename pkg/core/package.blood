@@ -1,0 +1,4 @@
+Package {
+    name: "bmlx.core"
+    caps: []
+}
